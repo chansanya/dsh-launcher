@@ -4,14 +4,19 @@
 
 DeepSeek Harness Web 的社区启动辅助工具：Windows 提供轻量桌面/托盘界面，Linux 提供系统级（默认推荐）和用户级两套 systemd 后台服务方案。**不附带维护者的账号、API Key、MCP 连接、个人 profile 或 Node/npm 缓存，也不是 DeepSeek 官方发行版。**
 
+**第一次使用先看 [快速上手](QUICKSTART.md)**：Windows 双击使用；Linux 默认系统级。文档把普通账号、root 终端和可选 `--user` 三种情况分开说明。
+
 ## 下载与系统要求
 
-在 [GitHub Actions](https://github.com/chansanya/dsh-launcher/actions/workflows/build.yml) 中打开成功的构建，从页面底部 Artifacts 下载：
+正式版本请到 **[GitHub Releases](https://github.com/chansanya/dsh-launcher/releases/latest)** 下载，不需要自己编译：
 
-- `dsh-launcher-windows`：含 Windows EXE、说明及 SHA-256 校验文件。下载后解压；Windows 不运行压缩包中的 EXE。
-- `dsh-launcher-linux`：含 Bash 脚本、systemd 系统级/用户级服务模板及使用说明，不是 Windows EXE。
+- `dsh-launcher-windows.zip`：Windows EXE、README、快速上手及安全说明。先解压，再运行 EXE。
+- `dsh-launcher-linux.tar.gz`：Bash 脚本、两套 systemd 服务模板和使用说明，不是 Windows EXE。
+- `SHA256SUMS-windows.txt` / `SHA256SUMS-linux.txt`：对应归档的 SHA-256 校验值。
 
-Actions 制品保留 30 天，下载可能需要登录 GitHub。每次推送 main、提交 PR 或手动运行工作流都会构建。**源码仓库不提交 EXE，制品来自干净的 GitHub runner。**
+发布包直接来自该版本的成功 CI 构建，不包含个人运行环境。Release 附件不受 Actions 的 30 天制品保留期限限制。开发测试版仍可在 [GitHub Actions](https://github.com/chansanya/dsh-launcher/actions/workflows/build.yml) 成功构建的 Artifacts 中下载，可能需要登录 GitHub。
+
+推送 main、发布版本标签、提交 PR 或手动运行工作流都会构建。**源码仓库不提交 EXE。** 更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 | 平台 | 要求 |
 | --- | --- |
@@ -69,6 +74,8 @@ npm install --prefix "$HOME\.dsh\runtime" @deepseek-ai/dsh@0.2.2-rc.5
 这些只是当前进程的可选设置，不会被写进仓库。通用 npm/npx 缓存递归清理已禁用：无法可靠证明所有 MCP/缓存未被使用，宁可保留，不以节省空间冒险删除运行依赖或知识图谱。
 
 ## Linux：两套后台服务，默认推荐系统级
+
+`--user` 只是“选择当前账号自己的服务”的开关，不是填写用户名。你用系统级时不加它；`--run-as developer` 才是在系统级安装时指定实际运行账号。系统级仍不允许 DSH 以 root 身份运行。详细按步骤操作见 [快速上手](QUICKSTART.md)。
 
 | 模式 | 系统级（默认，推荐虚拟机开发） | 用户级（可选） |
 | --- | --- | --- |
@@ -134,6 +141,8 @@ ssh -N -L 3080:127.0.0.1:3080 your-ssh-alias
 完整配置位置、参数、停止/卸载、权限、升级和无 systemd 的 nohup 备选见 **[Linux 使用方案](docs/linux.md)**。用户自行安装并配置 DSH；仓库不携带个人账号、MCP、模型或 SSH 配置。
 
 ## 源码构建和验证
+
+本节仅供克隆源码仓库的开发者使用。下载 Release 的用户无需编译，按包内快速上手运行即可。
 
 Windows 在源码目录双击 `build.cmd`，默认生成 `dsh-launcher.exe`，或执行：
 

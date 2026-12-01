@@ -77,7 +77,7 @@ jobs:
       - name: Package Linux service templates
         run: |
           mkdir -p dist
-          tar -czf dist/dsh-launcher-linux.tar.gz linux docs/linux.md readme.md SECURITY.md THIRD_PARTY_NOTICES.md
+          tar -czf dist/dsh-launcher-linux.tar.gz linux docs/linux.md readme.md QUICKSTART.md CHANGELOG.md SECURITY.md THIRD_PARTY_NOTICES.md
           cd dist
           sha256sum dsh-launcher-linux.tar.gz > SHA256SUMS-linux.txt
       - name: Upload Linux package
