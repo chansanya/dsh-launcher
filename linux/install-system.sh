@@ -18,7 +18,8 @@ while (( $# )); do
         --start) start=true; shift ;;
         --enable) enable=true; shift ;;
         --run-as|--node|--entry|--workdir|--port|--root|--destdir|--systemctl)
-            (( $# >= 2 )) && [[ -n $2 ]] || fail "Missing value for $1"
+            (( $# >= 2 )) || fail "Missing value for $1"
+            [[ -n $2 ]] || fail "Missing value for $1"
             case $1 in
                 --run-as) run_as=$2;; --node) node=$2;; --entry) entry=$2;;
                 --workdir) workdir=$2;; --port) port=$2;;
