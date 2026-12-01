@@ -19,6 +19,13 @@ tmp=$(mktemp -d /tmp/dsh-system-test.XXXXXX)
 [[ $tmp == /tmp/dsh-system-test.* && -d $tmp && -O $tmp && ! -L $tmp ]] || exit 1
 trap 'rm -rf -- "$tmp"' EXIT
 chmod 755 "$tmp"
+# The CI checkout may live below a private runner HOME. Never relax that HOME's
+# permissions: copy only public test inputs into our readable fixture instead.
+mkdir -p "$tmp/source/tests"
+cp -R -- "$repo/linux" "$tmp/source/linux"
+cp -R -- "$repo/tests/linux" "$tmp/source/tests/linux"
+chmod -R u=rwX,go=rX -- "$tmp/source"
+repo=$tmp/source
 fixture="$tmp/runtime space%\$literal&@@NODE@@"
 mkdir -p "$fixture/lib" "$tmp/work space%\$literal" "$tmp/stage" "$tmp/profile"
 chmod 755 "$fixture" "$fixture/lib" "$tmp/work space%\$literal"
