@@ -1,0 +1,39 @@
+# Generated binaries, archives and build outputs
+*.exe
+*.dll
+*.pdb
+*.zip
+*.tar.gz
+dist/
+artifacts/
+obj/
+bin/
+
+# Runtime state and credentials: never publish a user's profile
+.dsh/
+.dsh-launcher/
+node_modules/
+npm-cache/
+.env
+.env.*
+!.env.example
+*.log
+*.pid
+*.pem
+*.key
+*.pfx
+*.p12
+runtime.sh
+environment
+
+# Local editor / backup / temporary files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.bak
+*.original.*
+*.preview.*
+Thumbs.db
+.DS_Store

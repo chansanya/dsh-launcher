@@ -1,0 +1,89 @@
+name: Build and verify
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows portable launcher
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check publishable files
+        shell: powershell
+        run: .\scripts\check-release.ps1
+      - name: Build Windows executable
+        shell: cmd
+        run: build.cmd /nopause
+      - name: Test discovery and process ownership without a user profile
+        shell: powershell
+        run: .\scripts\test-windows.ps1
+      - name: Set up supported Node runtime
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: Verify a fresh public DSH installation
+        shell: powershell
+        env:
+          NPM_CONFIG_PREFIX: ${{ runner.temp }}/dsh-test-runtime
+          DSH_HOME: ${{ runner.temp }}/dsh-empty-home
+        run: |
+          npm install --global --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.5
+          if ($LASTEXITCODE -ne 0) { throw 'Public DSH installation failed.' }
+          .\scripts\test-installed-runtime.ps1
+      - name: Package explicit release inputs
+        shell: powershell
+        run: .\scripts\package-windows.ps1
+      - name: Upload Windows package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dsh-launcher-windows
+          path: |
+            dist/dsh-launcher-windows.zip
+            dist/SHA256SUMS-windows.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  linux:
+    name: Linux user-service scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Validate shell scripts and isolated service fixtures
+        run: |
+          command -v shellcheck
+          command -v systemd-analyze
+          bash tests/linux/test.sh
+      - name: Package Linux service templates
+        run: |
+          mkdir -p dist
+          tar -czf dist/dsh-launcher-linux.tar.gz linux docs/linux.md readme.md SECURITY.md THIRD_PARTY_NOTICES.md
+          cd dist
+          sha256sum dsh-launcher-linux.tar.gz > SHA256SUMS-linux.txt
+      - name: Upload Linux package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dsh-launcher-linux
+          path: |
+            dist/dsh-launcher-linux.tar.gz
+            dist/SHA256SUMS-linux.txt
+          if-no-files-found: error
+          retention-days: 30

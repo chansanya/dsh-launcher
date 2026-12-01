@@ -1,0 +1,22 @@
+# Generated locally by install.sh; never commit a rendered unit or credentials.
+[Unit]
+Description=DeepSeek Harness Web (current user)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=@@WORKDIR@@
+Environment=@@PATH@@
+EnvironmentFile=@@ENV@@
+ExecStart=:@@NODE@@ @@ENTRY@@ --profile web --host 127.0.0.1 --port @@PORT@@ --no-open
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
