@@ -1,0 +1,25 @@
+# Managed by dsh-launcher: system service v1
+[Unit]
+Description=DeepSeek Harness Web (system service, ordinary-user runtime)
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@@USER@@
+WorkingDirectory=@@WORKDIR@@
+Environment=@@HOME@@
+Environment=@@PATH@@
+EnvironmentFile=@@ENV@@
+ExecStart=:@@COMMAND@@
+KillMode=control-group
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

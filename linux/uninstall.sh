@@ -1,40 +1,17 @@
 #!/usr/bin/env bash
+# Default to the system service; user mode must be selected explicitly.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=common.sh
-source "$script_dir/common.sh"
-dry_run=false; purge=false
-while (( $# )); do
-    case $1 in
-        --dry-run) dry_run=true; shift ;;
-        --purge) purge=true; shift ;;
-        -h|--help) printf '%s\n' 'Usage: bash linux/uninstall.sh [--dry-run] [--purge]' 'Stops/disables only dsh-web.service; --purge also removes launcher environment/runtime files, never DSH profiles or npm packages.'; exit 0 ;;
-        *) fail "Unknown option: $1" ;;
+mode=system; selected=; args=()
+for arg in "$@"; do
+    case $arg in
+        --system|--user)
+            next=${arg#--}
+            if [[ -n $selected && $selected != "$next" ]]; then
+                printf 'Error: --system and --user conflict.\n' >&2; exit 1
+            fi
+            selected=$next; mode=$next ;;
+        *) args+=("$arg") ;;
     esac
 done
-$dry_run || require_user
-init_paths
-# These exact absolute paths are the entire deletion scope. Never recursively remove directories.
-paths=("$unit_file" "$data_dir/run.sh" "$data_dir/common.sh")
-if $purge; then paths+=("$env_file" "$runtime_file"); fi
-for path in "${paths[@]}"; do
-    absolute_path "$path"
-    [[ ! -L $path ]] || fail "Refusing symlink destination: $path"
-    [[ ! -d $path ]] || fail "Refusing directory destination: $path"
-done
-printf 'Target unit: %s\n' "$unit_file"
-printf 'Remove file: %s\n' "${paths[@]}"
-if $dry_run; then
-    printf '%s\n' 'Would stop, disable, remove listed files, and daemon-reload. Linger unchanged; no files written.'
-    exit 0
-fi
-systemctl --user show-environment >/dev/null || fail 'No reachable user systemd manager. Nothing removed.'
-# Do not remove files while a failed stop could leave a running service orphaned.
-if systemctl --user cat dsh-web.service >/dev/null 2>&1; then
-    systemctl --user stop dsh-web.service
-    systemctl --user disable dsh-web.service
-fi
-rm -f -- "${paths[@]}"
-systemctl --user daemon-reload
-printf '%s\n' 'Removed launcher files. DSH profiles, credentials, npm packages, logs, directories and linger were not changed.'
-if ! $purge; then printf 'Preserved configuration: %s\n' "$config_dir"; fi
+exec /bin/bash "$script_dir/uninstall-$mode.sh" "${args[@]}"

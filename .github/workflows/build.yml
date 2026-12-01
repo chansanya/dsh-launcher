@@ -60,7 +60,7 @@ jobs:
           retention-days: 30
 
   linux:
-    name: Linux user-service scripts
+    name: Linux system and user services
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -72,6 +72,8 @@ jobs:
           command -v shellcheck
           command -v systemd-analyze
           bash tests/linux/test.sh
+      - name: Validate system service in an isolated staging root
+        run: sudo bash tests/linux/test-system.sh
       - name: Package Linux service templates
         run: |
           mkdir -p dist

@@ -40,18 +40,18 @@ assert_contains() { [[ $1 == *"$2"* ]] || { printf 'Missing: %s\n' "$2" >&2; exi
 # bash syntax for every delivered script.
 for script in "$root"/linux/*.sh "$root"/tests/linux/*.sh; do bash -n "$script"; done
 # Dry run must not create configuration or call even mocked systemctl.
-out=$(bash "$root/linux/install.sh" --dry-run)
+out=$(bash "$root/linux/install.sh" --user --dry-run)
 assert_contains "$out" '127.0.0.1 --port 3080 --no-open'
 assert_contains "$out" 'ExecStart=:"'
 assert_contains "$out" '%%'
 [[ ! -e $MOCK_LOG && ! -e $XDG_CONFIG_HOME/dsh-launcher ]]
-if bash "$root/linux/install.sh" --dry-run --port 0 >/dev/null 2>&1; then exit 1; fi
-if bash "$root/linux/install.sh" --dry-run --node relative >/dev/null 2>&1; then exit 1; fi
-if MOCK_NODE_FAIL=1 bash "$root/linux/install.sh" --dry-run >/dev/null 2>&1; then exit 1; fi
-if MOCK_SYSTEMCTL_FAIL=1 bash "$root/linux/install.sh" >/dev/null 2>&1; then exit 1; fi
+if bash "$root/linux/install.sh" --user --dry-run --port 0 >/dev/null 2>&1; then exit 1; fi
+if bash "$root/linux/install.sh" --user --dry-run --node relative >/dev/null 2>&1; then exit 1; fi
+if MOCK_NODE_FAIL=1 bash "$root/linux/install.sh" --user --dry-run >/dev/null 2>&1; then exit 1; fi
+if MOCK_SYSTEMCTL_FAIL=1 bash "$root/linux/install.sh" --user >/dev/null 2>&1; then exit 1; fi
 [[ ! -e $XDG_CONFIG_HOME/dsh-launcher ]]
 : > "$MOCK_LOG"
-bash "$root/linux/install.sh" > /dev/null
+bash "$root/linux/install.sh" --user > /dev/null
 unit=$XDG_CONFIG_HOME/systemd/user/dsh-web.service
 env_file=$XDG_CONFIG_HOME/dsh-launcher/environment
 runtime=$XDG_CONFIG_HOME/dsh-launcher/runtime.sh
@@ -62,7 +62,7 @@ assert_contains "$(< "$unit")" 'KillMode=control-group'
 assert_contains "$(< "$unit")" 'UMask=0077'
 assert_contains "$(< "$unit")" 'Restart=on-failure'
 printf '# user customization\n' >> "$env_file"
-bash "$root/linux/install.sh" --start > /dev/null
+bash "$root/linux/install.sh" --user --start > /dev/null
 assert_contains "$(< "$env_file")" '# user customization'
 assert_contains "$(< "$MOCK_LOG")" '--user start dsh-web.service'
 [[ $(< "$MOCK_LOG") != *enable* ]]
@@ -85,15 +85,15 @@ if command -v shellcheck >/dev/null; then
     shellcheck -x -P "$root/linux" "$root"/linux/*.sh "$root"/tests/linux/*.sh
 else printf 'SKIP: shellcheck unavailable (required in Linux CI)\n'; fi
 # Dry uninstall changes nothing; default preserves config; purge does not touch profile.
-bash "$root/linux/uninstall.sh" --dry-run --purge > /dev/null
+bash "$root/linux/uninstall.sh" --user --dry-run --purge > /dev/null
 [[ -f $unit && -f $env_file ]]
 mkdir -p "$HOME/.deepseek-harness"
 printf 'profile sentinel\n' > "$HOME/.deepseek-harness/sentinel"
-bash "$root/linux/uninstall.sh" > /dev/null
+bash "$root/linux/uninstall.sh" --user > /dev/null
 [[ ! -e $unit && -f $env_file && -f $runtime && ! -e $XDG_DATA_HOME/dsh-launcher/run.sh ]]
-bash "$root/linux/uninstall.sh" --purge > /dev/null
+bash "$root/linux/uninstall.sh" --user --purge > /dev/null
 [[ ! -e $env_file && ! -e $runtime && -f $HOME/.deepseek-harness/sentinel ]]
 # Reject symlink destinations, even on dry run uninstall.
 ln -s "$HOME/.deepseek-harness/sentinel" "$env_file"
-if bash "$root/linux/uninstall.sh" --dry-run --purge >/dev/null 2>&1; then exit 1; fi
+if bash "$root/linux/uninstall.sh" --user --dry-run --purge >/dev/null 2>&1; then exit 1; fi
 printf '%s\n' 'PASS: syntax, dry-run, mocked install/start/uninstall, quoting, permissions, runtime argv/cwd/exit, profile preservation.'
