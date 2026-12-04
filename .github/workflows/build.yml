@@ -30,7 +30,7 @@ jobs:
       - name: Build Windows executable
         shell: cmd
         run: build.cmd /nopause
-      - name: Test discovery and process ownership without a user profile
+      - name: Test isolated runtime safety and tray restoration
         shell: powershell
         run: .\scripts\test-windows.ps1
       - name: Set up supported Node runtime
@@ -77,7 +77,7 @@ jobs:
       - name: Package Linux service templates
         run: |
           mkdir -p dist
-          tar -czf dist/dsh-launcher-linux.tar.gz linux docs/linux.md readme.md QUICKSTART.md CHANGELOG.md SECURITY.md THIRD_PARTY_NOTICES.md
+          tar -czf dist/dsh-launcher-linux.tar.gz linux docs/linux.md readme.md CHANGELOG.md SECURITY.md THIRD_PARTY_NOTICES.md
           cd dist
           sha256sum dsh-launcher-linux.tar.gz > SHA256SUMS-linux.txt
       - name: Upload Linux package

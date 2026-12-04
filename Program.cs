@@ -995,6 +995,10 @@ namespace DshLauncher
     {
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hwnd, int command);
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hwnd);
         private readonly NumericUpDown _port = new NumericUpDown();
         private readonly FlatBtn _start = new FlatBtn();
         private readonly FlatBtn _stop = new FlatBtn();
@@ -1033,7 +1037,9 @@ namespace DshLauncher
         private readonly ContextMenuStrip _trayMenu = new ContextMenuStrip();
         private bool _exitRequested;
         private bool _trayTipShown;
+        private bool _trayTransition;
         private FormWindowState _restoreWindowState = FormWindowState.Normal;
+        private Rectangle _restoreWindowBounds = Rectangle.Empty;
 
         public MainForm()
         {
@@ -1099,9 +1105,12 @@ namespace DshLauncher
             _tray.Visible = true;
             Resize += delegate
             {
+                if (_trayTransition || _exitRequested) return;
                 if (WindowState == FormWindowState.Minimized) HideToTray();
-                else _restoreWindowState = WindowState;
+                else RememberWindowPlacement();
             };
+            Move += delegate { RememberWindowPlacement(); };
+            Shown += delegate { RememberWindowPlacement(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
                 // 系统关机、Application.Exit 等正常退出流程不应被拦截。
@@ -1115,24 +1124,78 @@ namespace DshLauncher
 
         private void HideToTray()
         {
-            if (IsDisposed || _exitRequested) return;
-            _tray.Visible = true;
-            ShowInTaskbar = false;
-            Hide();
-            if (!_trayTipShown)
+            if (IsDisposed || _exitRequested || _trayTransition) return;
+            RememberWindowPlacement();
+            _trayTransition = true;
+            try
             {
-                _trayTipShown = true;
-                _tray.ShowBalloonTip(2500, "启动器已收起", "双击托盘图标恢复窗口，右键菜单可退出启动器。", ToolTipIcon.Info);
+                _tray.Visible = true;
+                // Hide already removes the taskbar button. Changing ShowInTaskbar
+                // here recreates the HWND in the middle of native minimization.
+                Hide();
+                if (!_trayTipShown)
+                {
+                    _trayTipShown = true;
+                    _tray.ShowBalloonTip(2500, "启动器已收起", "双击托盘图标恢复窗口，右键菜单可退出启动器。", ToolTipIcon.Info);
+                }
             }
+            finally { _trayTransition = false; }
         }
 
         private void RestoreFromTray()
         {
-            if (IsDisposed || _exitRequested) return;
-            ShowInTaskbar = true;
-            WindowState = _restoreWindowState;
-            Show();
-            Activate();
+            if (IsDisposed || _exitRequested || _trayTransition) return;
+            FormWindowState target = _restoreWindowState == FormWindowState.Maximized
+                ? FormWindowState.Maximized : FormWindowState.Normal;
+            bool wasHidden = !Visible || IsIconic(Handle);
+            _trayTransition = true;
+            try
+            {
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                Show();
+                // WinForms' cached WindowState can say Normal while the HWND is
+                // still iconic. Restore the actual native window before activating.
+                if (IsIconic(Handle)) ShowWindow(Handle, 9); // SW_RESTORE
+                if (wasHidden && WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
+                if (WindowState == FormWindowState.Normal)
+                {
+                    Rectangle bounds = wasHidden && !_restoreWindowBounds.IsEmpty ? _restoreWindowBounds : Bounds;
+                    if (!IsWindowReachable(bounds))
+                    {
+                        Rectangle area = Screen.PrimaryScreen.WorkingArea;
+                        bounds.Location = new Point(area.Left + Math.Max(0, (area.Width - bounds.Width) / 2),
+                            area.Top + Math.Max(0, (area.Height - bounds.Height) / 2));
+                    }
+                    if (Bounds != bounds) Bounds = bounds;
+                }
+                WindowState = target;
+                _restoreWindowState = target;
+                BringToFront();
+                Activate();
+            }
+            finally { _trayTransition = false; }
+            RememberWindowPlacement();
+        }
+
+        private void RememberWindowPlacement()
+        {
+            if (_trayTransition || IsDisposed || !Visible || !IsHandleCreated || IsIconic(Handle)
+                || WindowState == FormWindowState.Minimized) return;
+            _restoreWindowState = WindowState;
+            if (WindowState == FormWindowState.Normal && IsWindowReachable(Bounds))
+                _restoreWindowBounds = Bounds;
+        }
+
+        private static bool IsWindowReachable(Rectangle bounds)
+        {
+            Rectangle title = new Rectangle(bounds.Left, bounds.Top, bounds.Width, Math.Min(32, bounds.Height));
+            foreach (Screen screen in Screen.AllScreens)
+            {
+                Rectangle visible = Rectangle.Intersect(title, screen.WorkingArea);
+                if (visible.Width >= Math.Min(120, screen.WorkingArea.Width)
+                    && visible.Height >= Math.Min(16, title.Height)) return true;
+            }
+            return false;
         }
 
         protected override void Dispose(bool disposing)
