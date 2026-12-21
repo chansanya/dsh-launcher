@@ -7,16 +7,18 @@ usage() {
     printf '%s\n' 'Usage: bash linux/install.sh [--system (default) | --user] [options]' \
       'System options: --run-as USER --node /absolute/node --entry /absolute/lib/bin.js' \
       '  --workdir /absolute/dir --port 3080 --start --enable --dry-run' \
+      '  --allow-root  Explicitly allow User=root (full host root; dangerous)' \
       'Staging/testing only: --root DIR (alias --destdir), --systemctl /absolute/marked-mock' \
-      'Defaults: SUDO_USER (never root), target account HOME, 127.0.0.1:3080; install + daemon-reload only.' \
+      'Defaults: SUDO_USER (root only with --allow-root), target account HOME, 127.0.0.1:3080; install + daemon-reload only.' \
       'No user creation, npm installation, profile/credential copying, shell rc loading, or user-service changes.'
 }
-run_as=; node=; entry=; workdir=; port=3080; start=false; enable=false
+run_as=; node=; entry=; workdir=; port=3080; start=false; enable=false; allow_root=false
 while (( $# )); do
     case $1 in
         --dry-run) dry_run=true; shift ;;
         --start) start=true; shift ;;
         --enable) enable=true; shift ;;
+        --allow-root) allow_root=true; shift ;;
         --run-as|--node|--entry|--workdir|--port|--root|--destdir|--systemctl)
             (( $# >= 2 )) || fail "Missing value for $1"
             [[ -n $2 ]] || fail "Missing value for $1"
@@ -32,11 +34,20 @@ while (( $# )); do
 done
 $dry_run || require_admin
 run_as=${run_as:-${SUDO_USER:-}}
-[[ -n $run_as ]] || fail 'Specify --run-as EXISTING_NONROOT_USER; root without a non-root SUDO_USER has no default target.'
+if [[ -z $run_as ]]; then
+    $allow_root || fail 'Specify --run-as EXISTING_NONROOT_USER, or pass --allow-root explicitly to run as root.'
+    run_as=root
+fi
 [[ $run_as =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*\$?$ ]] || fail 'Expected an existing account name, not a UID or systemd specifier.'
 account=$(getent passwd "$run_as") || fail "Account does not exist: $run_as (no users are created)."
 IFS=: read -r account_name _ account_uid _ _ account_home _ <<< "$account"
-[[ $account_name == "$run_as" && $account_uid =~ ^[0-9]+$ && $account_uid != 0 ]] || fail 'The service User must be an existing non-root account (UID 0 is forbidden).'
+[[ $account_name == "$run_as" && $account_uid =~ ^[0-9]+$ ]] || fail 'The service User must be an existing account.'
+if [[ $account_uid == 0 ]] && ! $allow_root; then
+    fail 'The service User must be an existing non-root account (UID 0 is forbidden unless --allow-root is explicitly set).'
+fi
+if [[ $account_uid == 0 ]]; then
+    printf '%s\n' 'Warning: --allow-root selected. DSH, MCP servers and plugins will run with full host root privileges.' >&2
+fi
 if (( EUID != 0 )); then
     $dry_run || fail 'Root is required.'
     [[ $account_uid == "$EUID" ]] || fail 'A non-root dry-run may only inspect its own account; pass your own account name with --run-as.'
@@ -52,8 +63,12 @@ absolute_path "$workdir"
 init_system_paths
 # env -i prevents root NODE_OPTIONS, PATH, npm settings, etc. reaching the probe.
 # runuser executes bash without login mode; no user-controlled program runs as root.
-probe=(/usr/bin/env -i "HOME=$account_home" "USER=$run_as" "LOGNAME=$run_as" PATH=/usr/local/bin:/usr/bin:/bin /bin/bash "$script_dir/system-runtime.sh" "$node" "$entry" "$workdir")
-if (( EUID == 0 )); then
+probe=(/usr/bin/env -i)
+if [[ $account_uid == 0 ]]; then
+    probe+=(DSH_LAUNCHER_ALLOW_ROOT=1)
+fi
+probe+=("HOME=$account_home" "USER=$run_as" "LOGNAME=$run_as" PATH=/usr/local/bin:/usr/bin:/bin /bin/bash "$script_dir/system-runtime.sh" "$node" "$entry" "$workdir")
+if (( EUID == 0 && account_uid != 0 )); then
     command -v runuser >/dev/null || fail 'runuser is required to probe the runtime safely.'
     runtime=$(runuser -u "$run_as" -- "${probe[@]}") || fail 'Runtime discovery failed as the target user; pass --node and --entry explicitly.'
 else

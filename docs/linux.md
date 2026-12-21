@@ -12,7 +12,7 @@
 | 独立入口 | `install-system.sh` | `install-user.sh` |
 | 管理者 | 系统 systemd / PID 1 | 当前用户的 systemd 管理器 |
 | 服务名 | `dsh.service`，命令可简写 `dsh` | `dsh-web.service`，命令可简写 `dsh-web` |
-| DSH 身份 | `--run-as` 指定的普通用户，或有效的 `SUDO_USER` | 当前普通用户 |
+| DSH 身份 | `--run-as` 指定的普通用户，或有效的 `SUDO_USER`；显式 `--allow-root` 时可为 root | 当前普通用户 |
 | 安装权限 | 需要管理员权限 | 不需要管理员权限 |
 | 后台常驻 | 不依赖登录会话，无需 linger | 注销后是否常驻受用户管理器策略影响，通常需 linger |
 | 自启目标 | `multi-user.target` | 用户管理器的 `default.target` |
@@ -53,13 +53,24 @@ bash linux/install.sh --dry-run --run-as "$USER"
 sudo bash linux/install.sh
 ```
 
-直接以 root 登录时，必须给出已存在的非 root 运行账号：
+直接以 root 登录时，默认必须给出已存在的非 root 运行账号：
 
 ```bash
 bash linux/install.sh --run-as developer
 ```
 
-`developer` 是示例账号名，需要替换为目标机器上真实存在的普通用户。安装器不创建账号，拒绝运行用户为 root/UID 0。管理员只是安装和管理服务，不是 DSH 的实际运行身份。
+`developer` 是示例账号名，需要替换为目标机器上真实存在的普通用户。安装器不创建账号，默认拒绝运行用户为 root/UID 0。管理员只是安装和管理服务，不是 DSH 的实际运行身份。
+
+只有显式接受整机 root 权限风险时才使用 `--allow-root`：
+
+```bash
+bash linux/install.sh --allow-root --run-as root \
+  --workdir /root/workspace \
+  --node /root/.local/share/fnm/node-versions/v24.24.0/installation/bin/node \
+  --entry /root/.local/share/fnm/node-versions/v24.24.0/installation/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
+```
+
+root 模式会生成 `User=root`、`HOME=/root` 的系统服务。DSH、MCP 和插件将拥有整台主机的 root 权限，禁止暴露到公网或不可信网络。未显式传入 `--allow-root` 时，`--run-as root` 仍然失败。
 
 sudo 可能移除交互 shell 的 PATH，安装器也不会加载用户的 nvm/fnm shell rc。常见安装可以自动发现；自定义 prefix、多版本或未发现时，推荐在普通用户终端先展开路径，再传给 sudo：
 
@@ -69,7 +80,7 @@ sudo bash linux/install.sh --run-as "$USER" \
   --entry "$(npm root -g)/@deepseek-ai/dsh/lib/bin.js"
 ```
 
-Node/DSH 入口的运行校验以目标普通用户执行，而不是 root。必须让目标用户能读取/执行这些文件、读取安装器目录中的辅助脚本，并能进入工作目录；不要从该用户无法读取的 root 私有目录执行安装。需要额外工作目录时，先创建目录，然后传入：
+Node/DSH 入口的运行校验以目标运行账号执行。普通账号模式要求目标用户能读取/执行这些文件、读取安装器目录中的辅助脚本，并能进入工作目录；不要从该用户无法读取的 root 私有目录执行安装。root 模式需显式传入 `--allow-root`，并使用 root 可访问的运行时。需要额外工作目录时，先创建目录，然后传入：
 
 ```bash
 sudo bash linux/install.sh --run-as "$USER" \

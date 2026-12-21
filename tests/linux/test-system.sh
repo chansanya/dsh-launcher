@@ -44,6 +44,20 @@ touch "$probe_log"; chown "$uid" "$probe_log"
     printf '[[ ${1:-} == -e ]] || exit 79\nexit 0\n'
 } > "$fixture/node"
 chmod 755 "$fixture/node"
+root_fixture="$tmp/root-runtime"
+root_probe_log=$tmp/root-probe.log
+mkdir -p "$root_fixture/lib" "$tmp/root-work" "$tmp/root-stage"
+chmod 755 "$root_fixture" "$root_fixture/lib" "$tmp/root-work"
+printf '{"name":"@deepseek-ai/dsh"}\n' > "$root_fixture/package.json"
+printf '// offline root entry\n' > "$root_fixture/lib/bin.js"
+{
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    printf '[[ $EUID == 0 ]] || exit 77\n'
+    printf '[[ $HOME == /root && -z ${NODE_OPTIONS:-} ]] || exit 78\n'
+    printf 'printf "%%s\\n" "$EUID:$HOME" >> %q\n' "$root_probe_log"
+    printf '[[ ${1:-} == -e ]] || exit 79\nexit 0\n'
+} > "$root_fixture/node"
+chmod 755 "$root_fixture/node"
 mock=$tmp/mock-systemctl
 log=$tmp/systemctl.log
 {
@@ -57,6 +71,7 @@ printf '#!/usr/bin/env bash\nprintf "Unexpected systemctl invocation\\n" >&2\nex
 chmod 755 "$tmp/guard-bin/systemctl"
 export PATH="$tmp/guard-bin:$PATH" NODE_OPTIONS=--must-not-reach-user-runtime
 args=(--run-as "$account" --node "$fixture/node" --entry "$fixture/lib/bin.js" --workdir "$tmp/work space%\$literal" --root "$tmp/stage" --systemctl "$mock")
+root_args=(--allow-root --run-as root --node "$root_fixture/node" --entry "$root_fixture/lib/bin.js" --workdir "$tmp/root-work" --root "$tmp/root-stage" --systemctl "$mock")
 assert_contains() { [[ $1 == *"$2"* ]] || { printf 'Missing: %s\n' "$2" >&2; exit 1; }; }
 reject() { if "$@" > "$tmp/rejected.log" 2>&1; then printf 'Unexpected success:' >&2; printf ' %q' "$@" >&2; exit 1; fi; }
 for script in "$repo"/linux/*.sh "$repo"/tests/linux/*.sh; do bash -n "$script"; done
@@ -68,6 +83,27 @@ reject env -u SUDO_USER bash "$repo/linux/install.sh" --dry-run
 reject bash "$repo/linux/install.sh" "${args[@]}" --run-as root
 reject bash "$repo/linux/install.sh" "${args[@]}" --run-as 0
 reject runuser -u "$account" -- /bin/bash "$repo/linux/install.sh" "${args[@]}"
+# Root is only allowed through the explicit --allow-root opt-in.
+out=$(bash "$repo/linux/install.sh" "${root_args[@]}" --dry-run 2> "$tmp/root-preview.err")
+assert_contains "$out" 'User=root'
+assert_contains "$out" 'HOME=/root'
+assert_contains "$out" "WorkingDirectory=$tmp/root-work"
+assert_contains "$out" '--profile web --host 127.0.0.1 --port 3080 --no-open'
+assert_contains "$(< "$tmp/root-preview.err")" 'Warning: --allow-root selected'
+[[ ! -e $tmp/root-stage/etc ]]
+: > "$root_probe_log"
+bash "$repo/linux/install.sh" "${root_args[@]}" > "$tmp/root-install.out" 2> "$tmp/root-install.err"
+root_unit=$tmp/root-stage/etc/systemd/system/dsh.service
+[[ -f $root_unit && $(stat -c %u:%a "$root_unit") == 0:644 ]]
+assert_contains "$(< "$root_unit")" 'User=root'
+assert_contains "$(< "$root_unit")" 'HOME=/root'
+assert_contains "$(< "$root_unit")" "WorkingDirectory=$tmp/root-work"
+assert_contains "$(< "$root_unit")" '--profile web --host 127.0.0.1 --port 3080 --no-open'
+assert_contains "$(< "$root_probe_log")" '0:/root'
+assert_contains "$(< "$tmp/root-install.err")" 'Warning: --allow-root selected'
+out=$(env -u SUDO_USER bash "$repo/linux/install.sh" --allow-root --node "$root_fixture/node" --entry "$root_fixture/lib/bin.js" --workdir "$tmp/root-work" --root "$tmp/root-default-stage" --systemctl "$mock" --dry-run)
+assert_contains "$out" 'User=root'
+rm -f -- "$log"
 # Root can see this directory, but the service account cannot enter it.
 mkdir -m 700 "$tmp/root-only-workdir"
 reject bash "$repo/linux/install.sh" "${args[@]}" --workdir "$tmp/root-only-workdir"

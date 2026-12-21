@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Executed ONLY after dropping privileges. Never source a login shell or shell rc.
+# Executed after dropping privileges, except an explicit installer --allow-root probe.
+# Never source a login shell or shell rc.
 set -euo pipefail
-(( EUID != 0 )) || { printf 'Runtime probing must not run as root.\n' >&2; exit 1; }
+if (( EUID == 0 )) && [[ ${DSH_LAUNCHER_ALLOW_ROOT:-0} != 1 ]]; then
+    printf 'Runtime probing must not run as root without explicit --allow-root.\n' >&2
+    exit 1
+fi
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=common.sh
 source "$script_dir/common.sh"
@@ -28,7 +32,7 @@ fi
 absolute_path "$node"
 [[ -x $node && ! -d $node ]] || fail "Node is not executable by the service user: $node"
 node=$(readlink -f -- "$node")
-"$node" -e 'const [a,b]=process.versions.node.split(".").map(Number);if(a<24||(a===24&&b<9))process.exit(1)' >/dev/null || fail 'Node >=24.9 is required; install/update it as the ordinary user, then pass --node.'
+"$node" -e 'const [a,b]=process.versions.node.split(".").map(Number);if(a<24||(a===24&&b<9))process.exit(1)' >/dev/null || fail 'Node >=24.9 is required; install/update it for the service user, then pass --node.'
 if [[ -z $entry ]]; then
     candidates=("$(dirname -- "$node")/../lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
       "$HOME/.local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"

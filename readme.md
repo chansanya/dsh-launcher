@@ -7,7 +7,7 @@ DeepSeek Harness Web 的社区启动工具：Windows 桌面/托盘启动器，Li
 ## 下载与准备
 
 - [正式发布版](https://github.com/chansanya/dsh-launcher/releases/latest)：Windows 下载 `dsh-launcher-windows.zip`，Linux 下载 `dsh-launcher-linux.tar.gz`，先解压再使用。
-- [最新 CI 构建](https://github.com/chansanya/dsh-launcher/actions/workflows/build.yml)：打开最新成功记录，在 Artifacts 下载；可能需要登录 GitHub，保留 30 天。**未发布的托盘修复请使用最新成功 CI 制品，旧版 v0.1.0 附件不覆盖。**
+- [最新 CI 构建](https://github.com/chansanya/dsh-launcher/actions/workflows/build.yml)：打开最新成功记录，在 Artifacts 下载；可能需要登录 GitHub，保留 30 天。**v0.2.0 起请优先使用正式发布版；旧版 v0.1.0 附件不覆盖。**
 - `SHA256SUMS-*.txt` 用于核对对应压缩包。GitHub 自动提供的 Source code 是源码，不是 Windows EXE。
 
 | 平台 | 前提 |
@@ -68,7 +68,7 @@ sudo systemctl enable dsh          # 开机自启，不立即启动
 sudo systemctl enable --now dsh    # 开机自启并立即启动
 ```
 
-系统级由系统管理，不依赖用户登录，不需要 linger，但 **DSH 仍以普通账号运行，不允许 root/UID 0**。
+系统级由系统管理，不依赖用户登录，不需要 linger。默认仍以普通账号运行并拒绝 root/UID 0；只有显式传入 `--allow-root` 才允许 root 模式。
 
 ### 直接以 root 登录虚拟机
 
@@ -80,6 +80,19 @@ systemctl start dsh
 ```
 
 把 `developer` 换成真实已有账号。root 终端的 `$USER` 通常是 root，不要在这里用 `--run-as "$USER"`。脚本目录与运行时必须让目标账号可读/可执行，不要从仅 root 可访问的私有目录安装。root 管理命令可以省略 sudo。
+
+### 显式 root 模式（高风险）
+
+默认安装仍然拒绝 root。只有明确接受 DSH、MCP 和插件拥有整台主机 root 权限时，才使用：
+
+```bash
+bash linux/install.sh --allow-root --run-as root \
+  --workdir /root/workspace \
+  --node /root/.local/share/fnm/node-versions/v24.24.0/installation/bin/node \
+  --entry /root/.local/share/fnm/node-versions/v24.24.0/installation/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
+```
+
+root 模式生成的 `dsh.service` 使用 `User=root`，并以 `HOME=/root` 运行。它没有权限隔离，禁止将这样的 DSH 暴露到公网或不可信网络。未带 `--allow-root` 时，`--run-as root` 仍会被拒绝。
 
 ### sudo 环境找不到运行时
 

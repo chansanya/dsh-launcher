@@ -1,6 +1,10 @@
 # 更新记录
 
-## 未发布
+## v0.2.0
+
+### 新增
+
+- Linux 系统服务新增显式 `--allow-root` opt-in：仅在明确接受整机 root 权限风险时允许 `User=root`，默认仍拒绝 root/UID 0；root 模式使用受控环境探测运行时并生成 `HOME=/root` 的 systemd 服务。
 
 ### 修复
 
