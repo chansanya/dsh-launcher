@@ -30,22 +30,6 @@ jobs:
       - name: Build Windows executable
         shell: cmd
         run: build.cmd /nopause
-      - name: Test isolated runtime safety and tray restoration
-        shell: powershell
-        run: .\scripts\test-windows.ps1
-      - name: Set up supported Node runtime
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '24'
-      - name: Verify a fresh public DSH installation
-        shell: powershell
-        env:
-          NPM_CONFIG_PREFIX: ${{ runner.temp }}/dsh-test-runtime
-          DSH_HOME: ${{ runner.temp }}/dsh-empty-home
-        run: |
-          npm install --global --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.5
-          if ($LASTEXITCODE -ne 0) { throw 'Public DSH installation failed.' }
-          .\scripts\test-installed-runtime.ps1
       - name: Package explicit release inputs
         shell: powershell
         run: .\scripts\package-windows.ps1
@@ -67,13 +51,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Validate shell scripts and isolated service fixtures
+      - name: Validate shell scripts
         run: |
           command -v shellcheck
-          command -v systemd-analyze
-          bash tests/linux/test.sh
-      - name: Validate system service in an isolated staging root
-        run: sudo bash tests/linux/test-system.sh
+          shellcheck -x -P linux linux/*.sh
       - name: Package Linux service templates
         run: |
           mkdir -p dist

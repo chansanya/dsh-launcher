@@ -24,7 +24,7 @@
 ## 2. 共同前提：先完成自己的 DSH 配置
 
 - Linux、Bash 4+、GNU coreutils。系统级需要 systemd、util-linux 的 `runuser` 和账号查询工具 `getent`；用户级还需要可用的用户管理器。
-- Node.js **至少 24.9.0**。当前验证的 DSH 版本为 **0.2.2-rc.5**。
+- Node.js 版本必须满足所装 DSH 包声明的 `engines.node`；DSH 不固定版本，以 npm 的 `latest` 标签或你显式安装的版本为准。最新版可能要求更新的 Node 24 LTS 或更高，安装前可在 npm 包页面或 `npm view @deepseek-ai/dsh@latest engines.node` 查看。
 - 以普通用户安装并使用 Node/DSH，不要用 `sudo npm install` 作为获取 root 运行环境的捷径。
 - 默认仅绑定 loopback，不提供公开监听参数；DSH 与工具可执行代码，不应以 root 运行或直接当作公共网站暴露。
 
@@ -32,7 +32,7 @@
 
 ```bash
 node --version
-npm install -g @deepseek-ai/dsh@0.2.2-rc.5
+npm install -g @deepseek-ai/dsh@latest
 dsh --profile web --host 127.0.0.1 --port 3080 --no-open
 ```
 
@@ -198,7 +198,40 @@ sudo systemctl start dsh
 
 继续使用同一个普通用户即可使用其原有 HOME/profile。旧配置不会被自动删掉；不要同时开启两套相同端口的服务。不自动关闭 linger，因为它可能服务于该用户的其他程序。
 
-## 6. 两套共有的运行行为
+## 6. 更新 DSH 到最新版
+
+Linux 服务运行的是 Node 和 DSH 的绝对路径。先用实际运行服务的普通账号升级：
+
+```bash
+npm install -g @deepseek-ai/dsh@latest
+node --version
+npm view @deepseek-ai/dsh@latest version engines.node
+```
+
+启动器安装脚本和服务模板本身不固定 DSH 版本，但 systemd unit 记录的是绝对路径。Node 不变且全局 DSH 原地更新时，通常只需重启服务；如果升级 Node、更换 fnm/nvm 版本或 DSH 入口路径变化，必须重新执行对应模式的安装步骤，再启动服务：
+
+```bash
+# 系统级，Node 和入口路径未变化：
+sudo systemctl restart dsh
+
+# 系统级，升级 Node 或入口路径变化（在服务运行账号已登录的普通终端）：
+sudo systemctl stop dsh
+sudo bash linux/install.sh --run-as "$USER"
+sudo systemctl start dsh
+
+# 用户级（Node 和入口路径未变化）：
+systemctl --user restart dsh-web
+# 用户级，升级 Node 或入口路径变化：
+systemctl --user stop dsh-web
+bash linux/install.sh --user
+systemctl --user start dsh-web
+```
+
+root 登录终端请把 `--run-as "$USER"` 换成实际普通账号名（例如 `--run-as developer`）；不要用 `sudo npm install` 给 root 安装。若升级 Node 后需要明确指定新路径，可传 `--node` 和 `--entry`（参见上文“找不到运行时”示例）。
+
+如果最新安装的 DSH 因 Node 版本不满足 `engines.node` 而无法启动，请先升级该普通用户的 Node（例如通过 fnm/nvm 安装较新的 Node 24 LTS 或更新版本）。安装器不会替你自动升级 Node，也不会在不兼容时伪装成功。更新模型/工具安装不会自动迁移或删除个人 profile；profile 仍位于该运行账号自己的 DSH 数据目录。
+
+## 7. 两套共有的运行行为
 
 - 仅监听 `127.0.0.1`，固定 web profile，不能通过 installer 参数改成公网监听。
 - `Restart=on-failure`，延迟 10 秒，300 秒内限制 5 次启动；错误不会无限快速重试。
@@ -212,7 +245,7 @@ sudo systemctl start dsh
 ssh -N -L 3080:127.0.0.1:3080 your-ssh-alias
 ```
 
-## 7. 无 systemd 的临时后台运行
+## 8. 无 systemd 的临时后台运行
 
 普通用户可用前台 runner 或 nohup：
 
@@ -226,17 +259,5 @@ printf '%s\n' "$!" > "$HOME/.local/state/dsh-launcher/web.pid"
 ```
 
 runner 最后 exec 为 Node，传递信号及退出码，不解析 systemd 环境文件。停止前核对 PID 对应进程；不要直接信任过期 PID 或宽泛 pkill node。nohup/tmux 不提供服务管理器的失败恢复、自启和 cgroup 清理，也不保证发行版不会在注销时统一终止会话。
-
-## 8. 自测与验证范围
-
-```bash
-# 普通用户运行：语法、ShellCheck、用户级隔离测试：
-shellcheck -x -P linux linux/*.sh tests/linux/*.sh
-bash tests/linux/test.sh
-# 系统级测试需要 root，但只写私有临时 staging 根，只调用 mock systemctl：
-sudo bash tests/linux/test-system.sh
-```
-
-测试不能在真实 `/etc` 安装服务、不能启动真实 DSH、不能读取或修改个人 profile。系统级测试使用隔离目录和明确 mock，检查非 root 身份、配置权限、两模式分发、root 拒绝、文件归属保护、symlink、防误删和重装行为；生成的 unit 用 systemd-analyze 离线校验。**这些不是实际开机、注销、MCP 网络连接或长期运行验收**，需用户在目标 Linux 虚拟机显式验证。
 
 参考：[systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)、[systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)、[systemd.kill](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html)、[loginctl](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)。

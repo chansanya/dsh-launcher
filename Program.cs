@@ -1,6 +1,6 @@
 // dsh web 启动器
 //
-// 提供启动/停止、显示带 token 的访问地址；通用 npx 缓存清理保守禁用。
+// 提供启动/停止、显示带 token 的访问地址、动态更新 DSH/Node 与保守缓存清理。
 // 用 Windows 自带的 csc（C# 5）编译，运行在 .NET Framework 4.8 上；
 // 界面靠自绘实现，不依赖第三方 UI 库。
 
@@ -14,11 +14,17 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("DSH Launcher")]
+[assembly: AssemblyProduct("DSH Launcher")]
+[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyFileVersion("0.3.0.0")]
 
 namespace DshLauncher
 {
@@ -216,6 +222,7 @@ namespace DshLauncher
         public string Dir;
         public string Bin;
         public string Version;
+        public string NodeEngine;
         public DateTime Time;
     }
 
@@ -240,8 +247,125 @@ namespace DshLauncher
 
     static class RuntimeDiscovery
     {
-        internal const string InstallHelp = "请先安装 Node.js >=24.9.0，再在终端执行：\r\nnpm install -g @deepseek-ai/dsh@0.2.2-rc.5\r\n启动器不会自动安装或下载任何包。";
-        internal const string CleanupNotice = "为避免误删运行中的 DSH、MCP 或其他程序，启动器不再支持通用 npm/npx 缓存清理。\r\n未删除任何缓存；未知目录、重解析点及运行状态不明的项目均保留。";
+        internal const string InstallHelp = "请先安装 Node.js，再在终端执行：\r\nnpm install -g @deepseek-ai/dsh@latest\r\n启动时不会自动安装或下载包；可在启动器内点击“更新 DSH”。";
+        internal const string CleanupNotice = "清理旧/废弃的 npx 缓存和启动器管理的旧 DSH runtime；当前版本、已知 MCP 包、个人 profile、账号和共享 npm cacache 均保留。请先停止服务再清理。";
+
+        private sealed class SemanticVersion
+        {
+            public int Major, Minor, Patch;
+            public string[] Pre;
+        }
+
+        private static SemanticVersion ParseSemantic(string text, bool allowPartial)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            Match match = Regex.Match(text.Trim(), @"^[vV]?(\d+)(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$");
+            if (!match.Success) return null;
+            if (!allowPartial && (match.Groups[2].Success == false || match.Groups[3].Success == false
+                || Regex.IsMatch(match.Groups[2].Value, @"[xX*]") || Regex.IsMatch(match.Groups[3].Value, @"[xX*]"))) return null;
+            int major;
+            if (!int.TryParse(match.Groups[1].Value, out major)) return null;
+            int minor = 0, patch = 0;
+            if (match.Groups[2].Success && Regex.IsMatch(match.Groups[2].Value, @"^\d+$")) int.TryParse(match.Groups[2].Value, out minor);
+            if (match.Groups[3].Success && Regex.IsMatch(match.Groups[3].Value, @"^\d+$")) int.TryParse(match.Groups[3].Value, out patch);
+            return new SemanticVersion { Major = major, Minor = minor, Patch = patch,
+                Pre = match.Groups[4].Success ? match.Groups[4].Value.Split('.') : new string[0] };
+        }
+
+        private static int CompareSemantic(SemanticVersion left, SemanticVersion right)
+        {
+            if (left.Major != right.Major) return left.Major.CompareTo(right.Major);
+            if (left.Minor != right.Minor) return left.Minor.CompareTo(right.Minor);
+            if (left.Patch != right.Patch) return left.Patch.CompareTo(right.Patch);
+            if (left.Pre.Length == 0 || right.Pre.Length == 0)
+                return left.Pre.Length == right.Pre.Length ? 0 : (left.Pre.Length == 0 ? 1 : -1);
+            for (int i = 0; i < Math.Min(left.Pre.Length, right.Pre.Length); i++)
+            {
+                int a, b;
+                bool na = int.TryParse(left.Pre[i], out a), nb = int.TryParse(right.Pre[i], out b);
+                int result = na && nb ? a.CompareTo(b) : (na ? -1 : (nb ? 1 : string.Compare(left.Pre[i], right.Pre[i], StringComparison.Ordinal)));
+                if (result != 0) return result;
+            }
+            return left.Pre.Length.CompareTo(right.Pre.Length);
+        }
+
+        internal static int CompareVersions(string left, string right)
+        {
+            SemanticVersion a = ParseSemantic(left, false), b = ParseSemantic(right, false);
+            if (a != null && b != null) return CompareSemantic(a, b);
+            if (a != null) return 1;
+            if (b != null) return -1;
+            return string.Compare(left ?? "", right ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Supports the common npm engine ranges used by DSH: || alternatives,
+        // caret/tilde, >=, >, <=, <, =, exact versions and x ranges.
+        internal static bool NodeSatisfies(string nodeVersion, string range)
+        {
+            if (string.IsNullOrWhiteSpace(range)) return true;
+            SemanticVersion version = ParseSemantic(nodeVersion, false);
+            if (version == null) return false;
+            foreach (string alternative in range.Split(new[] { "||" }, StringSplitOptions.None))
+            {
+                string group = alternative.Trim();
+                if (group.Length == 0) continue;
+                bool matches = true;
+                foreach (string rawToken in group.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string token = rawToken.Trim();
+                    if (token == "*" || token == "x" || token == "X") continue;
+                    Match match = Regex.Match(token, @"^(\^|~|>=|<=|>|<|=)?[vV]?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z.-]+))?$");
+                    if (!match.Success) { matches = false; break; }
+                    string op = match.Groups[1].Value;
+                    if (match.Groups[2].Value == "x" || match.Groups[2].Value == "X" || match.Groups[2].Value == "*") continue;
+                    SemanticVersion lower = ParseSemantic(token.Substring(op.Length), true);
+                    if (lower == null) { matches = false; break; }
+                    bool hasMinor = match.Groups[3].Success && Regex.IsMatch(match.Groups[3].Value, @"^\d+$");
+                    bool hasPatch = match.Groups[4].Success && Regex.IsMatch(match.Groups[4].Value, @"^\d+$");
+                    int cmp = CompareSemantic(version, lower);
+                    if (op == ">=") matches = cmp >= 0;
+                    else if (op == ">") matches = cmp > 0;
+                    else if (op == "<=") matches = cmp <= 0;
+                    else if (op == "<") matches = cmp < 0;
+                    else if (op == "^")
+                    {
+                        int upperMajor, upperMinor = 0, upperPatch = 0;
+                        if (lower.Major > 0) upperMajor = lower.Major + 1;
+                        else if (!hasMinor) upperMajor = 1;
+                        else if (lower.Minor > 0 || !hasPatch) { upperMajor = 0; upperMinor = lower.Minor + 1; }
+                        else { upperMajor = 0; upperPatch = lower.Patch + 1; }
+                        SemanticVersion upper = new SemanticVersion { Major = upperMajor, Minor = upperMinor, Patch = upperPatch, Pre = new string[0] };
+                        matches = cmp >= 0 && CompareSemantic(version, upper) < 0;
+                    }
+                    else if (op == "~")
+                    {
+                        SemanticVersion upper = !hasMinor
+                            ? new SemanticVersion { Major = lower.Major + 1, Minor = 0, Patch = 0, Pre = new string[0] }
+                            : new SemanticVersion { Major = lower.Major, Minor = lower.Minor + 1, Patch = 0, Pre = new string[0] };
+                        matches = cmp >= 0 && CompareSemantic(version, upper) < 0;
+                    }
+                    else if (op == "=" || (!hasMinor && !hasPatch))
+                    {
+                        if (!hasMinor && !hasPatch)
+                        {
+                            SemanticVersion upper = new SemanticVersion { Major = lower.Major + 1, Minor = 0, Patch = 0, Pre = new string[0] };
+                            matches = cmp >= 0 && CompareSemantic(version, upper) < 0;
+                        }
+                        else if (!hasPatch)
+                        {
+                            SemanticVersion upper = new SemanticVersion { Major = lower.Major, Minor = lower.Minor + 1, Patch = 0, Pre = new string[0] };
+                            matches = cmp >= 0 && CompareSemantic(version, upper) < 0;
+                        }
+                        else matches = cmp == 0;
+                    }
+                    else matches = cmp == 0;
+                    if (!matches) break;
+                }
+                if (matches) return true;
+            }
+            return false;
+        }
+
 
         internal static string AbsolutePath(string value, string setting)
         {
@@ -315,6 +439,62 @@ namespace DshLauncher
                 return path; // An explicit override is authoritative; never silently replace it.
             }
 
+            bool foundOld = false;
+            // An explicit running-runtime hint stays authoritative; other discovery
+            // picks the highest installed compatible version instead of PATH order.
+            string hint = settings.Env("DSH_NODE_EXECUTABLE");
+            if (!string.IsNullOrEmpty(hint))
+            {
+                try
+                {
+                    string hintedPath = AbsolutePath(hint, "DSH_NODE_EXECUTABLE");
+                    if (File.Exists(hintedPath))
+                    {
+                        string hintedVersion = probe(hintedPath);
+                        if (SupportedNodeVersion(hintedVersion)) return hintedPath;
+                        foundOld = true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!(ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException
+                        || ex is InvalidOperationException || ex is Win32Exception || ex is NotSupportedException)) throw;
+                }
+            }
+            List<string> candidates = NodeCandidates(settings);
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string best = null, bestVersion = null;
+            foreach (string candidate in candidates)
+            {
+                if (string.IsNullOrEmpty(candidate)) continue;
+                try
+                {
+                    string path = AbsolutePath(candidate, "Node 路径");
+                    if (!seen.Add(path) || !File.Exists(path)) continue;
+                    string version = probe(path);
+                    if (SupportedNodeVersion(version))
+                    {
+                        if (best == null || CompareVersions(version, bestVersion) > 0)
+                        {
+                            best = path;
+                            bestVersion = version;
+                        }
+                    }
+                    else foundOld = true;
+                }
+                catch (Exception ex)
+                {
+                    if (!(ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException
+                        || ex is InvalidOperationException || ex is Win32Exception || ex is NotSupportedException)) throw;
+                }
+            }
+            if (best != null) return best;
+            throw new InvalidOperationException((foundOld ? "检测到 Node，但没有可运行的 >=24.9.0 版本。" : "未找到可运行的 Node.js >=24.9.0。")
+                + "\r\n可用 DSH_LAUNCHER_NODE 指定已安装 node.exe 的绝对路径。\r\n" + InstallHelp);
+        }
+
+        private static List<string> NodeCandidates(RuntimeSettings settings)
+        {
             List<string> candidates = new List<string>();
             candidates.Add(settings.Env("DSH_NODE_EXECUTABLE"));
             foreach (string entry in (settings.Env("PATH") ?? "").Split(';'))
@@ -338,9 +518,30 @@ namespace DshLauncher
                 foreach (string version in Directories(root)) candidates.Add(Path.Combine(version, "node.exe"));
             }
             candidates.Add(Path.Combine(settings.ProgramFiles, @"nodejs\node.exe"));
+            return candidates;
+        }
+
+        internal static string FindCompatibleNode(RuntimeSettings settings, Func<string, string> probe, string range)
+        {
+            string explicitNode = settings.Env("DSH_LAUNCHER_NODE");
+            if (!string.IsNullOrEmpty(explicitNode))
+            {
+                string path = AbsolutePath(explicitNode, "DSH_LAUNCHER_NODE");
+                string version = null;
+                if (File.Exists(path))
+                {
+                    try { version = probe(path); }
+                    catch { version = null; }
+                }
+                if (!SupportedNodeVersion(version))
+                    throw new InvalidOperationException("DSH_LAUNCHER_NODE 不是可运行且满足基础要求的 Node。");
+                if (!NodeSatisfies(version, range))
+                    throw new InvalidOperationException("DSH_LAUNCHER_NODE 的 Node " + version + " 不满足此 DSH 版本要求的 engines.node：" + range + "。请升级 Node 或取消 DSH_LAUNCHER_NODE 覆盖。");
+                return path;
+            }
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            bool foundOld = false;
-            foreach (string candidate in candidates)
+            string best = null, bestVersion = null;
+            foreach (string candidate in NodeCandidates(settings))
             {
                 if (string.IsNullOrEmpty(candidate)) continue;
                 try
@@ -348,8 +549,12 @@ namespace DshLauncher
                     string path = AbsolutePath(candidate, "Node 路径");
                     if (!seen.Add(path) || !File.Exists(path)) continue;
                     string version = probe(path);
-                    if (SupportedNodeVersion(version)) return path;
-                    foundOld = true; // Keep searching: PATH may be Node 20 while fnm has Node 24.
+                    if (!SupportedNodeVersion(version) || !NodeSatisfies(version, range)) continue;
+                    if (best == null || CompareVersions(version, bestVersion) > 0)
+                    {
+                        best = path;
+                        bestVersion = version;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -357,8 +562,10 @@ namespace DshLauncher
                         || ex is InvalidOperationException || ex is Win32Exception || ex is NotSupportedException)) throw;
                 }
             }
-            throw new InvalidOperationException((foundOld ? "检测到 Node，但没有可运行的 >=24.9.0 版本。" : "未找到可运行的 Node.js >=24.9.0。")
-                + "\r\n可用 DSH_LAUNCHER_NODE 指定已安装 node.exe 的绝对路径。\r\n" + InstallHelp);
+            if (best == null)
+                throw new InvalidOperationException("未找到满足此 DSH 版本 engines.node 的 Node：" + (string.IsNullOrEmpty(range) ? ">=24.9.0" : range)
+                    + "。请先升级 Node（例如 fnm install 24 或 nvm install 24，安装最新的 Node 24 LTS/更新版本），再重试。");
+            return best;
         }
 
         internal static ProcessStartInfo ServerStartInfo(string node, string bin, int port, string workdir, string path)
@@ -392,6 +599,11 @@ namespace DshLauncher
             catch (ArgumentException) { return new string[0]; }
         }
 
+        internal static string ManagedRoot(RuntimeSettings settings)
+        {
+            return Path.Combine(settings.LocalData, "dsh-launcher", "versions");
+        }
+
         internal static CacheHit FindDsh(RuntimeSettings settings, string node)
         {
             string explicitBin = settings.Env("DSH_LAUNCHER_DSH_BIN");
@@ -403,41 +615,62 @@ namespace DshLauncher
                     throw new InvalidOperationException("DSH_LAUNCHER_DSH_BIN 必须指向已安装的 DSH JavaScript bin（例如 lib\\bin.js），不是 npm 的 .cmd 包装脚本。");
                 return new CacheHit { Dir = Path.GetDirectoryName(bin), Bin = bin, Version = "显式路径" };
             }
-            List<string> roots = new List<string> {
-                Path.Combine(settings.AppData, @"npm\node_modules\@deepseek-ai\dsh"),
-                Path.Combine(Path.GetDirectoryName(node), @"node_modules\@deepseek-ai\dsh"),
-                Join(settings.Env("npm_config_prefix"), @"node_modules\@deepseek-ai\dsh"),
-            };
             string runtime = settings.Env("DSH_LAUNCHER_RUNTIME");
             if (!string.IsNullOrEmpty(runtime))
             {
                 runtime = AbsolutePath(runtime, "DSH_LAUNCHER_RUNTIME");
-                roots.Add(runtime);
-                roots.Add(Path.Combine(runtime, @"node_modules\@deepseek-ai\dsh"));
+                CacheHit explicitHit = ReadPackage(Path.Combine(runtime, @"node_modules\@deepseek-ai\dsh"));
+                if (explicitHit != null) return explicitHit;
+                explicitHit = ReadPackage(runtime);
+                if (explicitHit != null) return explicitHit;
+                throw new InvalidOperationException("DSH_LAUNCHER_RUNTIME 中未找到有效的 @deepseek-ai/dsh（需含 package.json 与 lib\\bin.js）。");
             }
-            roots.Add(Path.Combine(settings.Home, @".dsh\runtime\node_modules\@deepseek-ai\dsh"));
-            roots.Add(settings.Env("DSH_INSTALL_DIR"));
-            foreach (string root in roots)
-            {
-                CacheHit hit = ReadPackage(root);
-                if (hit != null) return hit;
-            }
+            CacheHit managed = FindManaged(settings);
+            if (managed != null) return managed;
+
+            CacheHit best = null;
+            List<string> roots = new List<string> {
+                Path.Combine(settings.AppData, @"npm\node_modules\@deepseek-ai\dsh"),
+                Join(settings.Env("npm_config_prefix"), @"node_modules\@deepseek-ai\dsh"),
+                Path.Combine(settings.Home, @".dsh\runtime\node_modules\@deepseek-ai\dsh"),
+                settings.Env("DSH_INSTALL_DIR"),
+            };
+            if (!string.IsNullOrEmpty(node)) roots.Add(Path.Combine(Path.GetDirectoryName(node), @"node_modules\@deepseek-ai\dsh"));
+            foreach (string root in roots) Consider(ReadPackage(root), ref best);
             foreach (string cache in new[] { settings.Env("npm_config_cache"), Path.Combine(settings.LocalData, "npm-cache") })
             {
                 if (string.IsNullOrEmpty(cache)) continue;
-                CacheHit best = null;
                 foreach (string dir in Directories(Path.Combine(cache, "_npx")))
-                {
-                    CacheHit hit = ReadPackage(Path.Combine(dir, @"node_modules\@deepseek-ai\dsh"));
-                    if (hit != null && (best == null || hit.Time > best.Time)) best = hit;
-                }
-                if (best != null) return best;
+                    Consider(ReadPackage(Path.Combine(dir, @"node_modules\@deepseek-ai\dsh")), ref best);
             }
-            throw new InvalidOperationException("未找到已安装的 DSH（全局 npm、用户 runtime 或当前 npm 缓存）。\r\n"
+            if (best != null) return best;
+            throw new InvalidOperationException("未找到已安装的 DSH（全局 npm、用户 runtime、启动器管理版本或当前 npm 缓存）。\r\n"
                 + InstallHelp + "\r\n自定义安装可用 DSH_LAUNCHER_DSH_BIN 指定 lib\\bin.js 的绝对路径。");
         }
 
-        private static CacheHit ReadPackage(string directory)
+        private static void Consider(CacheHit hit, ref CacheHit best)
+        {
+            if (hit == null) return;
+            if (best == null) { best = hit; return; }
+            int comparison = CompareVersions(hit.Version, best.Version);
+            if (comparison > 0 || (comparison == 0 && hit.Time > best.Time)) best = hit;
+        }
+
+        internal static CacheHit FindManaged(RuntimeSettings settings)
+        {
+            string root = ManagedRoot(settings);
+            if (!Directory.Exists(root)) return null;
+            CacheHit best = null;
+            foreach (string directory in Directories(root))
+            {
+                string name = Path.GetFileName(directory);
+                if (string.IsNullOrEmpty(name) || name.StartsWith(".", StringComparison.Ordinal)) continue;
+                Consider(ReadPackage(Path.Combine(directory, @"node_modules\@deepseek-ai\dsh")), ref best);
+            }
+            return best;
+        }
+
+        internal static CacheHit ReadPackage(string directory)
         {
             if (string.IsNullOrEmpty(directory)) return null;
             try
@@ -446,17 +679,651 @@ namespace DshLauncher
                 string manifest = Path.Combine(directory, "package.json");
                 string bin = Path.Combine(directory, @"lib\bin.js");
                 if (!File.Exists(bin) || !File.Exists(manifest) || new FileInfo(manifest).Length > 1024 * 1024) return null;
-                Dictionary<string, string> metadata = ManifestStrings.Read(File.ReadAllText(manifest));
+                string json = File.ReadAllText(manifest);
+                Dictionary<string, string> metadata = ManifestStrings.Read(json);
                 string name, version;
                 if (!metadata.TryGetValue("name", out name) || name != Paths.PackageName
                     || !metadata.TryGetValue("version", out version) || string.IsNullOrWhiteSpace(version)) return null;
-                return new CacheHit { Dir = directory, Bin = bin, Version = version, Time = File.GetLastWriteTimeUtc(manifest) };
+                string engine = null;
+                try { engine = ManifestStrings.ReadNestedString(json, "engines", "node"); }
+                catch (FormatException) { engine = null; }
+                return new CacheHit { Dir = directory, Bin = bin, Version = version, NodeEngine = engine,
+                    Time = File.GetLastWriteTimeUtc(manifest) };
             }
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
             catch (ArgumentException) { return null; }
             catch (InvalidOperationException) { return null; }
             catch (FormatException) { return null; }
+        }
+    }
+
+    sealed class RuntimeToolResult
+    {
+        public int ExitCode;
+        public string Output = "";
+        public string Error = "";
+    }
+
+    sealed class DshReleaseInfo
+    {
+        public string Version;
+        public string NodeEngine;
+    }
+
+    sealed class RuntimeUpdateOutcome
+    {
+        public bool Updated;
+        public string Version;
+        public string PreviousVersion;
+        public string Bin;
+        public bool NodeInstalled;
+        public string NodeVersion;
+    }
+
+    // Explicit user-triggered updater: resolves npm's latest tag, checks the package's
+    // Node requirement, installs into a versioned user runtime and never touches profiles.
+    static class RuntimeUpdater
+    {
+        internal static string VersionsRoot(RuntimeSettings settings)
+        {
+            return Path.Combine(settings.LocalData, "dsh-launcher", "versions");
+        }
+
+        internal static string FindFnmExecutable(RuntimeSettings settings)
+        {
+            string configured = settings.Env("DSH_LAUNCHER_FNM");
+            if (!string.IsNullOrEmpty(configured))
+            {
+                string explicitPath = RuntimeDiscovery.AbsolutePath(configured, "DSH_LAUNCHER_FNM");
+                if (!File.Exists(explicitPath)) throw new InvalidOperationException("DSH_LAUNCHER_FNM 不存在：" + explicitPath);
+                return explicitPath;
+            }
+            List<string> candidates = new List<string>();
+            foreach (string entry in (settings.Env("PATH") ?? "").Split(';'))
+            {
+                string directory = entry.Trim().Trim('"');
+                if (directory.Length > 0) candidates.Add(Path.Combine(directory, "fnm.exe"));
+            }
+            foreach (string root in new[] { settings.Env("FNM_DIR"), Path.Combine(settings.AppData, "fnm"),
+                Path.Combine(settings.LocalData, "fnm"), Path.Combine(settings.Home, ".fnm") })
+            {
+                if (!string.IsNullOrEmpty(root)) candidates.Add(Path.Combine(root, "fnm.exe"));
+            }
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string candidate in candidates)
+            {
+                try
+                {
+                    string path = RuntimeDiscovery.AbsolutePath(candidate, "fnm 路径");
+                    if (seen.Add(path) && File.Exists(path)) return path;
+                }
+                catch (Exception) { }
+            }
+            throw new InvalidOperationException("未找到 fnm（fnm.exe）。请确保 fnm 在 PATH 中，或用 DSH_LAUNCHER_FNM 指定 fnm.exe 的绝对路径。");
+        }
+
+        private static List<string> CompatibleNodeSpecs(string engineRange)
+        {
+            List<string> specs = new List<string>();
+            foreach (Match match in Regex.Matches(engineRange ?? "", @"(?<![\w.])(?:\^|~|>=|>|=)?\s*v?(\d+)"))
+            {
+                int major;
+                if (!int.TryParse(match.Groups[1].Value, out major) || major <= 0) continue;
+                string spec = major.ToString();
+                if (!specs.Contains(spec)) specs.Add(spec);
+            }
+            specs.Sort(delegate(string left, string right) { return int.Parse(left).CompareTo(int.Parse(right)); });
+            if (specs.Count == 0) specs.Add("--lts");
+            return specs;
+        }
+
+        private static string InstallNodeWithFnm(RuntimeSettings settings, string engineRange,
+            Func<ProcessStartInfo, RuntimeToolResult> run, Func<string, string> probe, out string installedVersion)
+        {
+            string fnm = FindFnmExecutable(settings);
+            string lastError = "";
+            foreach (string spec in CompatibleNodeSpecs(engineRange))
+            {
+                ProcessStartInfo info = new ProcessStartInfo(fnm)
+                {
+                    Arguments = "install " + spec,
+                    WorkingDirectory = settings.Home,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                };
+                info.EnvironmentVariables["PATH"] = Path.GetDirectoryName(fnm) + ";" + (settings.Env("PATH") ?? "");
+                RuntimeToolResult result = run(info);
+                if (result.ExitCode != 0)
+                {
+                    lastError = "fnm install " + spec + " 失败（" + ToolFailure(result) + "）";
+                    continue;
+                }
+                try
+                {
+                    string node = RuntimeDiscovery.FindCompatibleNode(settings, probe, engineRange);
+                    installedVersion = probe(node);
+                    return node;
+                }
+                catch (InvalidOperationException ex) { lastError = ex.Message; }
+            }
+            throw new InvalidOperationException("通过 fnm 没有找到或安装到满足 DSH 要求的 Node：" + engineRange
+                + "。" + (string.IsNullOrEmpty(lastError) ? "" : "最后一次错误：" + lastError));
+        }
+
+        internal static string FindNpmCli(RuntimeSettings settings, string node)
+        {
+            string configured = settings.Env("DSH_LAUNCHER_NPM_CLI");
+            if (!string.IsNullOrEmpty(configured))
+            {
+                string explicitPath = RuntimeDiscovery.AbsolutePath(configured, "DSH_LAUNCHER_NPM_CLI");
+                if (!File.Exists(explicitPath)) throw new InvalidOperationException("DSH_LAUNCHER_NPM_CLI 不存在：" + explicitPath);
+                return explicitPath;
+            }
+            string directory = Path.GetDirectoryName(node);
+            string[] candidates = {
+                Path.Combine(directory, @"node_modules\npm\bin\npm-cli.js"),
+                Path.GetFullPath(Path.Combine(directory, @"..\lib\node_modules\npm\bin\npm-cli.js")),
+                Path.GetFullPath(Path.Combine(directory, @"..\node_modules\npm\bin\npm-cli.js")),
+            };
+            foreach (string candidate in candidates)
+                if (File.Exists(candidate)) return candidate;
+            throw new InvalidOperationException("未找到所选 Node 自带的 npm（node_modules\\npm\\bin\\npm-cli.js）。请重新安装包含 npm 的 Node，或用 DSH_LAUNCHER_NPM_CLI 指定 npm-cli.js 的绝对路径。");
+        }
+
+        private static ProcessStartInfo ToolStart(RuntimeSettings settings, string node, string npmCli, string arguments, string workdir)
+        {
+            ProcessStartInfo info = new ProcessStartInfo(node)
+            {
+                Arguments = "\"" + npmCli + "\" " + arguments,
+                WorkingDirectory = workdir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            info.EnvironmentVariables["ELECTRON_RUN_AS_NODE"] = "1";
+            info.EnvironmentVariables["PATH"] = Path.GetDirectoryName(node) + ";" + (settings.Env("PATH") ?? "");
+            info.EnvironmentVariables["npm_config_audit"] = "false";
+            info.EnvironmentVariables["npm_config_fund"] = "false";
+            info.EnvironmentVariables["npm_config_update_notifier"] = "false";
+            try { info.EnvironmentVariables.Remove("NODE_OPTIONS"); } catch (ArgumentException) { }
+            return info;
+        }
+
+        internal static RuntimeToolResult RunProcess(ProcessStartInfo info)
+        {
+            return RunProcess(info, null);
+        }
+
+        internal static RuntimeToolResult RunProcess(ProcessStartInfo info, Action<string> onLine)
+        {
+            using (Process process = new Process { StartInfo = info })
+            {
+                StringBuilder stdout = new StringBuilder();
+                StringBuilder stderr = new StringBuilder();
+                object sync = new object();
+                using (System.Threading.CountdownEvent eof = new System.Threading.CountdownEvent(2))
+                {
+                    process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        if (e.Data == null) { try { eof.Signal(); } catch (ObjectDisposedException) { } return; }
+                        lock (sync) stdout.AppendLine(e.Data);
+                        if (onLine != null) onLine(e.Data);
+                    };
+                    process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        if (e.Data == null) { try { eof.Signal(); } catch (ObjectDisposedException) { } return; }
+                        lock (sync) stderr.AppendLine(e.Data);
+                        if (onLine != null) onLine(e.Data);
+                    };
+                    process.Start();
+                    process.BeginOutputReadLine();
+                    process.BeginErrorReadLine();
+                    if (!process.WaitForExit(600000))
+                    {
+                        try { process.Kill(); process.WaitForExit(3000); } catch (InvalidOperationException) { }
+                        return new RuntimeToolResult { ExitCode = -1, Error = "npm 进程超过 10 分钟未完成，已终止。" };
+                    }
+                    // Direct process already exited: wait briefly for stream EOF without hanging
+                    // forever if a detached grandchild inherited a pipe handle.
+                    if (!eof.Wait(5000))
+                    {
+                        try { process.CancelOutputRead(); } catch (InvalidOperationException) { }
+                        try { process.CancelErrorRead(); } catch (InvalidOperationException) { }
+                    }
+                    lock (sync)
+                    {
+                        return new RuntimeToolResult { ExitCode = process.ExitCode, Output = stdout.ToString(), Error = stderr.ToString() };
+                    }
+                }
+            }
+        }
+
+        private static string ToolFailure(RuntimeToolResult result)
+        {
+            string text = ((result.Error ?? "") + "\r\n" + (result.Output ?? "")).Trim();
+            if (text.Length > 1200) text = text.Substring(text.Length - 1200);
+            return "退出码 " + result.ExitCode + (text.Length > 0 ? "：" + text : "");
+        }
+
+        internal static DshReleaseInfo FetchLatest(RuntimeSettings settings, string node, Func<ProcessStartInfo, RuntimeToolResult> run)
+        {
+            string npm = FindNpmCli(settings, node);
+            RuntimeToolResult result = run(ToolStart(settings, node, npm,
+                "view \"@deepseek-ai/dsh@latest\" version \"engines.node\" --json", Path.GetDirectoryName(node)));
+            if (result.ExitCode != 0)
+                throw new InvalidOperationException("无法查询 npm 最新版 DSH（" + ToolFailure(result) + "）。请检查网络和 npm registry 配置。");
+            Dictionary<string, string> fields;
+            try { fields = ManifestStrings.Read((result.Output ?? "").Trim()); }
+            catch (FormatException) { throw new InvalidOperationException("npm 返回的最新版 DSH 元数据无法解析。"); }
+            string version, engine;
+            if (!fields.TryGetValue("version", out version) || !Regex.IsMatch(version ?? "", @"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$"))
+                throw new InvalidOperationException("npm 返回了无效的 DSH 版本：" + (version ?? "(空)"));
+            fields.TryGetValue("engines.node", out engine);
+            return new DshReleaseInfo { Version = version, NodeEngine = engine ?? "" };
+        }
+
+        internal static RuntimeUpdateOutcome UpdateToLatest(RuntimeSettings settings, Func<string, string> probe,
+            Func<ProcessStartInfo, RuntimeToolResult> run)
+        {
+            return UpdateToLatest(settings, probe, run, null);
+        }
+
+        private static void CleanupStaleStaging(string root, Action<string> log)
+        {
+            if (!Directory.Exists(root)) return;
+            try
+            {
+                foreach (string dir in Directory.GetDirectories(root, ".staging-*"))
+                {
+                    try
+                    {
+                        if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) continue;
+                        Directory.Delete(dir, true);
+                        if (log != null) log("已清理上次未完成的暂存目录：" + Path.GetFileName(dir));
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        private static void MoveDirectoryWithRetry(string source, string destination)
+        {
+            for (int attempt = 0; attempt < 15; attempt++)
+            {
+                try
+                {
+                    Directory.Move(source, destination);
+                    return;
+                }
+                catch (IOException)
+                {
+                    if (attempt == 14) throw;
+                    System.Threading.Thread.Sleep(500);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (attempt == 14) throw;
+                    System.Threading.Thread.Sleep(500);
+                }
+            }
+        }
+
+        internal static RuntimeUpdateOutcome UpdateToLatest(RuntimeSettings settings, Func<string, string> probe,
+            Func<ProcessStartInfo, RuntimeToolResult> run, Action<string> log)
+        {
+            if (!string.IsNullOrEmpty(settings.Env("DSH_LAUNCHER_DSH_BIN"))
+                || !string.IsNullOrEmpty(settings.Env("DSH_LAUNCHER_RUNTIME")))
+                throw new InvalidOperationException("已设置显式 DSH 路径覆盖，启动器不会替换它。请取消 DSH_LAUNCHER_DSH_BIN / DSH_LAUNCHER_RUNTIME 后使用更新，或自行更新该路径对应的安装。");
+            if (log != null) log("正在检测本机 Node 环境…");
+            string discoveryNode = RuntimeDiscovery.FindNode(settings, probe);
+            if (log != null) log("使用 Node 查询 npm 上 @deepseek-ai/dsh@latest…");
+            DshReleaseInfo latest = FetchLatest(settings, discoveryNode, run);
+            if (log != null) log("npm 最新版本：" + latest.Version
+                + (string.IsNullOrEmpty(latest.NodeEngine) ? "" : "（要求 Node " + latest.NodeEngine + "）"));
+            string node;
+            bool nodeInstalled = false;
+            try
+            {
+                node = RuntimeDiscovery.FindCompatibleNode(settings, probe, latest.NodeEngine);
+            }
+            catch (InvalidOperationException)
+            {
+                if (!string.IsNullOrEmpty(settings.Env("DSH_LAUNCHER_NODE")))
+                    throw new InvalidOperationException("DSH_LAUNCHER_NODE 指向的 Node 不满足最新版 DSH 的 engines.node：" + latest.NodeEngine
+                        + "。请升级该 Node，或取消 DSH_LAUNCHER_NODE 覆盖后再使用自动更新。");
+                if (log != null) log("本机现有 Node 不满足要求，正在通过 fnm 安装兼容版本…");
+                string installedNodeVersion;
+                node = InstallNodeWithFnm(settings, latest.NodeEngine, run, probe, out installedNodeVersion);
+                nodeInstalled = true;
+                if (log != null) log("fnm 已安装并选用 Node " + installedNodeVersion);
+            }
+            string nodeVersion = probe(node);
+            string npm = FindNpmCli(settings, node);
+            CacheHit current = null;
+            try { current = RuntimeDiscovery.FindDsh(settings, discoveryNode); }
+            catch (InvalidOperationException) { }
+            if (current != null && RuntimeDiscovery.CompareVersions(current.Version, latest.Version) == 0)
+            {
+                return new RuntimeUpdateOutcome { Updated = false, Version = current.Version,
+                    PreviousVersion = current.Version, Bin = current.Bin, NodeInstalled = nodeInstalled, NodeVersion = nodeVersion };
+            }
+            string root = VersionsRoot(settings);
+            Directory.CreateDirectory(root);
+            CleanupStaleStaging(root, log);
+            string final = Path.Combine(root, latest.Version);
+            if (Directory.Exists(final))
+            {
+                CacheHit existing = RuntimeDiscovery.ReadPackage(Path.Combine(final, @"node_modules\@deepseek-ai\dsh"));
+                if (existing != null && (string.IsNullOrEmpty(existing.NodeEngine) || RuntimeDiscovery.NodeSatisfies(nodeVersion, existing.NodeEngine)))
+                {
+                    if (log != null) log("检测到目标版本目录已就绪：" + existing.Version);
+                    return new RuntimeUpdateOutcome { Updated = true, Version = existing.Version,
+                        PreviousVersion = current != null ? current.Version : "未安装", Bin = existing.Bin,
+                        NodeInstalled = nodeInstalled, NodeVersion = nodeVersion };
+                }
+                try { Directory.Delete(final, true); }
+                catch (Exception ex) { throw new InvalidOperationException("目标版本目录已存在且不完整，无法清理：" + final + "（" + ex.Message + "）"); }
+            }
+            string staging = Path.Combine(root, ".staging-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(staging);
+                try { File.SetAttributes(staging, File.GetAttributes(staging) | FileAttributes.NotContentIndexed); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                if (log != null) log("正在下载并安装 @deepseek-ai/dsh@" + latest.Version + "（使用 Node " + nodeVersion + "），请稍候…");
+                string installArgs = "install --prefix \"" + staging + "\" --no-save --package-lock=false --no-audit --no-fund --omit=dev \"@deepseek-ai/dsh@latest\"";
+                RuntimeToolResult result = run(ToolStart(settings, node, npm, installArgs, staging));
+                if (result.ExitCode != 0)
+                    throw new InvalidOperationException("DSH 更新失败（npm " + ToolFailure(result) + "）。原有版本保持不变。");
+                if (log != null) log("npm 下载安装完成，正在校验安装完整性…");
+                CacheHit installed = RuntimeDiscovery.ReadPackage(Path.Combine(staging, @"node_modules\@deepseek-ai\dsh"));
+                if (installed == null)
+                    throw new InvalidOperationException("npm 已完成，但没有找到有效的 @deepseek-ai/dsh 安装。原有版本保持不变。");
+                if (!string.IsNullOrEmpty(installed.NodeEngine) && !RuntimeDiscovery.NodeSatisfies(probe(node), installed.NodeEngine))
+                    throw new InvalidOperationException("已下载的 DSH 要求 Node " + installed.NodeEngine + "，当前 Node 不满足。原有版本保持不变。");
+                if (!Regex.IsMatch(installed.Version ?? "", @"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$"))
+                    throw new InvalidOperationException("安装包版本号包含不支持的字符，拒绝写入运行时目录。");
+                final = Path.Combine(root, installed.Version);
+                if (Directory.Exists(final))
+                {
+                    CacheHit existing = RuntimeDiscovery.ReadPackage(Path.Combine(final, @"node_modules\@deepseek-ai\dsh"));
+                    if (existing == null) throw new InvalidOperationException("目标运行时目录已存在但不完整：" + final);
+                    Directory.Delete(staging, true);
+                    installed = existing;
+                }
+                else MoveDirectoryWithRetry(staging, final);
+                return new RuntimeUpdateOutcome { Updated = true, Version = installed.Version,
+                    PreviousVersion = current != null ? current.Version : "未安装", Bin = installed.Bin,
+                    NodeInstalled = nodeInstalled, NodeVersion = nodeVersion };
+            }
+            catch
+            {
+                try { if (Directory.Exists(staging)) Directory.Delete(staging, true); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                throw;
+            }
+        }
+
+        internal static string Describe(RuntimeUpdateOutcome outcome)
+        {
+            if (outcome == null) return "";
+            string nodeMessage = outcome.NodeInstalled
+                ? "\r\n已通过 fnm 安装并选用兼容的 Node " + outcome.NodeVersion + "。" : "";
+            if (!outcome.Updated)
+                return "DSH 已是最新版本：" + outcome.Version + "，无需更新。" + nodeMessage;
+            return "DSH 已从 " + outcome.PreviousVersion + " 更新到 " + outcome.Version
+                + "。新版位于当前用户的独立 runtime，下次启动服务时生效；个人 profile 未改动。" + nodeMessage;
+        }
+    }
+
+    sealed class CacheCleanupItem
+    {
+        public string Path;
+        public string AllowedRoot;
+        public string Label;
+        public long Bytes;
+    }
+
+    sealed class CacheCleanupPlan
+    {
+        public readonly List<CacheCleanupItem> Items = new List<CacheCleanupItem>();
+        public long TotalBytes;
+        public string SelectedVersion = "";
+        public int SkippedUnsafe;
+    }
+
+    sealed class CacheCleanupResult
+    {
+        public int Deleted;
+        public int Skipped;
+        public long FreedBytes;
+    }
+
+    // Conservative cleanup: only obsolete DSH versions and abandoned launcher staging.
+    // The selected DSH version, other MCP/npm packages, profiles and shared npm cacache stay intact.
+    static class RuntimeCache
+    {
+        internal static CacheCleanupPlan FindCleanup(RuntimeSettings settings)
+        {
+            CacheCleanupPlan plan = new CacheCleanupPlan();
+            CacheHit selected = null;
+            try { selected = RuntimeDiscovery.FindDsh(settings, null); }
+            catch (InvalidOperationException) { }
+            plan.SelectedVersion = selected != null ? selected.Version : "";
+            string managedRoot = RuntimeUpdater.VersionsRoot(settings);
+            foreach (string directory in SafeDirectories(managedRoot))
+            {
+                string name = Path.GetFileName(directory);
+                if (name.StartsWith(".staging-", StringComparison.Ordinal))
+                {
+                    AddIfSafe(plan, managedRoot, directory, "未完成的更新暂存", false);
+                    continue;
+                }
+                CacheHit hit = RuntimeDiscovery.ReadPackage(Path.Combine(directory, @"node_modules\@deepseek-ai\dsh"));
+                if (hit == null || selected == null) continue;
+                if (RuntimeDiscovery.CompareVersions(hit.Version, selected.Version) < 0
+                    && !SameDirectory(hit.Dir, selected.Dir))
+                    AddIfSafe(plan, managedRoot, directory, "旧 DSH " + hit.Version + "（启动器 runtime）", true);
+            }
+            foreach (string cache in new[] { settings.Env("npm_config_cache"), Path.Combine(settings.LocalData, "npm-cache") })
+            {
+                if (string.IsNullOrEmpty(cache)) continue;
+                string npxRoot = Path.Combine(cache, "_npx");
+                foreach (string directory in SafeDirectories(npxRoot))
+                {
+                    CacheHit hit = RuntimeDiscovery.ReadPackage(Path.Combine(directory, @"node_modules\@deepseek-ai\dsh"));
+                    if (hit != null)
+                    {
+                        if (selected != null && RuntimeDiscovery.CompareVersions(hit.Version, selected.Version) < 0
+                            && !IsSameOrInside(directory, selected.Dir))
+                            AddIfSafe(plan, npxRoot, directory, "旧 DSH " + hit.Version + "（npx 缓存）", true);
+                        else if (selected == null) { /* keep DSH when its selected version is unknown */ }
+                        continue;
+                    }
+                    List<string> names = InstalledNpxPackages(directory);
+                    if (names.Count == 0 || ContainsProtectedPackage(names)) continue;
+                    string summary = string.Join(", ", names.ToArray());
+                    if (summary.Length > 60) summary = summary.Substring(0, 57) + "…";
+                    AddIfSafe(plan, npxRoot, directory, "npx 缓存（" + summary + "）", true);
+                }
+            }
+            plan.Items.Sort(delegate(CacheCleanupItem left, CacheCleanupItem right) { return right.Bytes.CompareTo(left.Bytes); });
+            return plan;
+        }
+
+        private static readonly string[] ProtectedPackageHints = {
+            "@deepseek-ai/dsh", "@modelcontextprotocol/", "mcp", "ssh-mcp-server", "server-memory", "server-github",
+            "server-filesystem", "server-sequential-thinking", "context7-mcp", "mcp-server-mysql", "magpie", "server-playwright"
+        };
+
+        private static List<string> InstalledNpxPackages(string directory)
+        {
+            List<string> names = new List<string>();
+            try
+            {
+                string modules = Path.Combine(directory, "node_modules");
+                if (!Directory.Exists(modules)) return names;
+                foreach (string folder in Directory.GetDirectories(modules))
+                {
+                    try
+                    {
+                        string name = Path.GetFileName(folder);
+                        if (name.StartsWith(".", StringComparison.Ordinal)) continue;
+                        if (name.StartsWith("@", StringComparison.Ordinal))
+                        {
+                            foreach (string child in Directory.GetDirectories(folder))
+                                if (File.Exists(Path.Combine(child, "package.json")))
+                                    names.Add(name + "/" + Path.GetFileName(child));
+                        }
+                        else if (File.Exists(Path.Combine(folder, "package.json"))) names.Add(name);
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                    catch (ArgumentException) { }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+            return names;
+        }
+
+        private static bool ContainsProtectedPackage(List<string> names)
+        {
+            foreach (string name in names)
+                foreach (string hint in ProtectedPackageHints)
+                    if (name.IndexOf(hint, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        private static void AddIfSafe(CacheCleanupPlan plan, string allowedRoot, string directory, string label, bool requireDirectChild)
+        {
+            if (requireDirectChild && !IsDirectChild(allowedRoot, directory)) return;
+            if (!IsDirectChild(allowedRoot, directory) || ContainsReparsePoint(directory))
+            {
+                plan.SkippedUnsafe++;
+                return;
+            }
+            long bytes = DirectorySize(directory);
+            plan.Items.Add(new CacheCleanupItem { Path = directory, AllowedRoot = allowedRoot, Label = label, Bytes = bytes });
+            plan.TotalBytes += bytes;
+        }
+
+        internal static CacheCleanupResult Delete(CacheCleanupPlan plan)
+        {
+            CacheCleanupResult result = new CacheCleanupResult();
+            foreach (CacheCleanupItem item in plan.Items)
+            {
+                if (!IsDirectChild(item.AllowedRoot, item.Path) || ContainsReparsePoint(item.Path))
+                {
+                    result.Skipped++;
+                    continue;
+                }
+                try
+                {
+                    Directory.Delete(item.Path, true);
+                    result.Deleted++;
+                    result.FreedBytes += item.Bytes;
+                }
+                catch (IOException) { result.Skipped++; }
+                catch (UnauthorizedAccessException) { result.Skipped++; }
+            }
+            return result;
+        }
+
+        private static string[] SafeDirectories(string root)
+        {
+            try
+            {
+                if (!Directory.Exists(root)) return new string[0];
+                return Directory.GetDirectories(root);
+            }
+            catch (IOException) { return new string[0]; }
+            catch (UnauthorizedAccessException) { return new string[0]; }
+            catch (ArgumentException) { return new string[0]; }
+        }
+
+        private static bool IsDirectChild(string root, string path)
+        {
+            try
+            {
+                string parent = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string child = Path.GetFullPath(path);
+                return string.Equals(Path.GetDirectoryName(child), parent, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(parent, child, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static bool IsSameOrInside(string directory, string packageDirectory)
+        {
+            try
+            {
+                string root = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                return Path.GetFullPath(packageDirectory).StartsWith(root, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception) { return true; }
+        }
+
+        private static bool SameDirectory(string left, string right)
+        {
+            try { return string.Equals(Path.GetFullPath(left).TrimEnd(Path.DirectorySeparatorChar), Path.GetFullPath(right).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase); }
+            catch (Exception) { return true; }
+        }
+
+        private static bool ContainsReparsePoint(string path)
+        {
+            try
+            {
+                Stack<string> pending = new Stack<string>();
+                pending.Push(path);
+                while (pending.Count > 0)
+                {
+                    string current = pending.Pop();
+                    if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return true;
+                    if ((File.GetAttributes(current) & FileAttributes.Directory) == 0) continue;
+                    foreach (string file in Directory.GetFiles(current))
+                        if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return true;
+                    foreach (string directory in Directory.GetDirectories(current)) pending.Push(directory);
+                }
+                return false;
+            }
+            catch (IOException) { return true; }
+            catch (UnauthorizedAccessException) { return true; }
+            catch (ArgumentException) { return true; }
+        }
+
+        private static long DirectorySize(string path)
+        {
+            long total = 0;
+            try
+            {
+                Stack<string> pending = new Stack<string>();
+                pending.Push(path);
+                while (pending.Count > 0)
+                {
+                    string current = pending.Pop();
+                    foreach (string file in Directory.GetFiles(current))
+                        try { total += new FileInfo(file).Length; } catch (IOException) { }
+                    foreach (string directory in Directory.GetDirectories(current)) pending.Push(directory);
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return total;
         }
     }
 
@@ -541,6 +1408,116 @@ namespace DshLauncher
             reader.Space();
             if (reader.pos != json.Length) throw new FormatException();
             return fields;
+        }
+
+        private string NestedObjectString(string key)
+        {
+            string result = null;
+            Need('{');
+            if (!Take('}'))
+            {
+                do
+                {
+                    string name = String(); Need(':');
+                    string value = Value(0);
+                    if (name == key) result = value;
+                } while (Take(','));
+                Need('}');
+            }
+            return result;
+        }
+
+        internal static string ReadNestedString(string json, string parent, string key)
+        {
+            ManifestStrings reader = new ManifestStrings(json);
+            string result = null;
+            reader.Need('{');
+            if (!reader.Take('}'))
+            {
+                do
+                {
+                    string name = reader.String(); reader.Need(':');
+                    if (name == parent) result = reader.NestedObjectString(key);
+                    else reader.Value(0);
+                } while (reader.Take(','));
+                reader.Need('}');
+            }
+            reader.Space();
+            if (reader.pos != json.Length) throw new FormatException();
+            return result;
+        }
+    }
+
+    sealed class LauncherReleaseInfo
+    {
+        public string Version;
+        public string Title;
+        public string HtmlUrl;
+        public bool HasUpdate;
+    }
+
+    // Checks GitHub Releases for a newer dsh-launcher release without touching user data.
+    static class LauncherUpdater
+    {
+        internal const string AppVersion = "0.3.0";
+        internal const string LatestReleaseApi = "https://api.github.com/repos/chansanya/dsh-launcher/releases/latest";
+        internal const string LatestReleasePage = "https://github.com/chansanya/dsh-launcher/releases/latest";
+        private const string RepoPrefix = "https://github.com/chansanya/dsh-launcher/";
+
+        internal static LauncherReleaseInfo CheckLatest()
+        {
+            // Enable TLS 1.2 on .NET Framework 4.8 for GitHub API connections.
+            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(LatestReleaseApi);
+            request.Method = "GET";
+            request.UserAgent = "dsh-launcher/" + AppVersion;
+            request.Accept = "application/vnd.github+json";
+            request.Timeout = 10000;
+            request.ReadWriteTimeout = 10000;
+
+            string json;
+            using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+            using (Stream stream = response.GetResponseStream())
+            {
+                if (stream == null) throw new InvalidOperationException("GitHub 返回空响应。");
+                using (MemoryStream buffer = new MemoryStream())
+                {
+                    byte[] chunk = new byte[8192];
+                    int read;
+                    while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+                    {
+                        if (buffer.Length + read > 512 * 1024)
+                            throw new InvalidOperationException("GitHub 响应过大，已中止读取。");
+                        buffer.Write(chunk, 0, read);
+                    }
+                    json = Encoding.UTF8.GetString(buffer.ToArray());
+                }
+            }
+
+            Dictionary<string, string> fields;
+            try { fields = ManifestStrings.Read(json); }
+            catch (FormatException) { throw new InvalidOperationException("无法解析 GitHub Release 元数据。"); }
+
+            string tag, name, htmlUrl;
+            fields.TryGetValue("tag_name", out tag);
+            fields.TryGetValue("name", out name);
+            fields.TryGetValue("html_url", out htmlUrl);
+
+            string version = (tag ?? "").Trim().TrimStart('v', 'V');
+            if (!Regex.IsMatch(version, @"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$"))
+                throw new InvalidOperationException("GitHub Release 版本号格式无效：" + (tag ?? "(空)"));
+
+            string safeUrl = (!string.IsNullOrEmpty(htmlUrl)
+                && htmlUrl.StartsWith(RepoPrefix, StringComparison.OrdinalIgnoreCase))
+                ? htmlUrl : LatestReleasePage;
+
+            return new LauncherReleaseInfo
+            {
+                Version = version,
+                Title = string.IsNullOrWhiteSpace(name) ? ("v" + version) : name.Trim(),
+                HtmlUrl = safeUrl,
+                HasUpdate = RuntimeDiscovery.CompareVersions(version, AppVersion) > 0,
+            };
         }
     }
 
@@ -1005,6 +1982,10 @@ namespace DshLauncher
         private readonly FlatBtn _clean = new FlatBtn();
         private readonly FlatBtn _copy = new FlatBtn();
         private readonly FlatBtn _open = new FlatBtn();
+        private readonly FlatBtn _updateRuntime = new FlatBtn();
+        private readonly FlatBtn _checkAppUpdate = new FlatBtn();
+        private readonly Label _runtimeInfo = new Label();
+        private readonly Label _appVersion = new Label();
 
         private readonly Dot _dot = new Dot();
         private readonly Label _state = new Label();
@@ -1026,9 +2007,12 @@ namespace DshLauncher
 
         private bool _busy;
         private bool _starting;
+        private bool _checkingAppUpdate;
+        private LauncherReleaseInfo _latestRelease;
         private Process _ownedProcess;
         private OwnedServer _ownedServer;
         private DateTime _startTime;
+        private DateTime _busyStartTime;
         private string _failure;
         private readonly Label _hint = new Label();
         private readonly System.Windows.Forms.Timer _copyTimer = new System.Windows.Forms.Timer();
@@ -1076,16 +2060,56 @@ namespace DshLauncher
             _clean.Location = new Point(642, 619);
             _clean.Size = new Size(130, 32);
             _clean.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
-            _clean.Click += delegate { CleanCache(); };
+            _clean.Click += async delegate { await CleanCache(); };
             Controls.Add(_clean);
 
+            _checkAppUpdate.Text = "检查软件更新";
+            _checkAppUpdate.TextColor = Theme.Text;
+            _checkAppUpdate.Fill = Theme.Card;
+            _checkAppUpdate.FillHover = Color.FromArgb(230, 237, 248);
+            _checkAppUpdate.Stroke = Theme.Border;
+            _checkAppUpdate.Location = new Point(502, 619);
+            _checkAppUpdate.Size = new Size(128, 32);
+            _checkAppUpdate.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
+            _checkAppUpdate.Click += async delegate { await CheckAppUpdateAsync(true); };
+            Controls.Add(_checkAppUpdate);
+
+            _updateRuntime.Text = "更新 DSH";
+            _updateRuntime.TextColor = Theme.Accent;
+            _updateRuntime.Fill = Theme.Card;
+            _updateRuntime.FillHover = Color.FromArgb(230, 237, 248);
+            _updateRuntime.Stroke = Theme.Border;
+            _updateRuntime.Location = new Point(28, 619);
+            _updateRuntime.Size = new Size(126, 32);
+            _updateRuntime.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
+            _updateRuntime.Click += async delegate { await UpdateRuntime(); };
+            Controls.Add(_updateRuntime);
+            _runtimeInfo.Text = "";
+            _runtimeInfo.Font = new Font(Theme.UiFont, 8.5f);
+            _runtimeInfo.ForeColor = Theme.TextDim;
+            _runtimeInfo.AutoSize = true;
+            _runtimeInfo.BackColor = Color.Transparent;
+            _runtimeInfo.Location = new Point(168, 627);
+            _runtimeInfo.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
+            Controls.Add(_runtimeInfo);
+
             _ticker.Interval = 1000;
-            _ticker.Tick += delegate { if (!_busy) RefreshState(); };
+            _ticker.Tick += delegate
+            {
+                if (_busy)
+                {
+                    LoadLogTail();
+                    int elapsed = Math.Max(0, (int)(DateTime.UtcNow - _busyStartTime).TotalSeconds);
+                    _meta.Text = "已用时 " + elapsed + " 秒";
+                    return;
+                }
+                RefreshState();
+            };
             _ticker.Start();
             _port.ValueChanged += delegate { if (!_busy && IsHandleCreated) RefreshState(); };
             _copyTimer.Interval = 1400;
             _copyTimer.Tick += delegate { _copyTimer.Stop(); _copy.Text = "复制地址"; };
-            Shown += delegate { RefreshState(); };
+            Shown += async delegate { RefreshState(); RefreshRuntimeInfoAsync(); await CheckAppUpdateAsync(false); };
             SetupTray();
         }
 
@@ -1229,6 +2253,14 @@ namespace DshLauncher
             Label title = MakeLabel("DeepSeek Harness", 15f, Theme.Text, 28, 30);
             title.Font = new Font("Segoe UI", 16f, FontStyle.Bold);
             Controls.Add(title);
+
+            _appVersion.Text = "v" + LauncherUpdater.AppVersion;
+            _appVersion.Font = new Font(Theme.UiFont, 8.5f);
+            _appVersion.ForeColor = Theme.TextDim;
+            _appVersion.AutoSize = true;
+            _appVersion.BackColor = Color.Transparent;
+            _appVersion.Location = new Point(title.Location.X + title.PreferredWidth + 10, 38);
+            Controls.Add(_appVersion);
 
             _state.Text = "正在检查服务";
             _state.Font = new Font(Theme.UiFont, 14.5f);
@@ -1384,16 +2416,122 @@ namespace DshLauncher
             _start.Enabled = !busy;
             _stop.Enabled = !busy;
             _clean.Enabled = !busy;
+            _updateRuntime.Enabled = !busy;
             if (busy)
             {
+                _busyStartTime = DateTime.UtcNow;
                 _start.Visible = false;
                 _state.Text = message;
                 _state.ForeColor = Theme.Accent;
+                _meta.Text = "已用时 0 秒";
                 _dot.DotColor = Theme.Accent;
                 _dot.Invalidate();
-                _hint.Text = "正在处理，窗口仍可正常操作";
+                _hint.Text = "正在处理，请查看下方运行日志";
             }
             else RefreshState();
+        }
+
+        private async void RefreshRuntimeInfoAsync()
+        {
+            try
+            {
+                string label = await Task.Run(delegate
+                {
+                    try
+                    {
+                        RuntimeSettings settings = RuntimeSettings.Current();
+                        string node = RuntimeDiscovery.FindNode(settings, RuntimeDiscovery.ProbeNode);
+                        CacheHit hit = RuntimeDiscovery.FindDsh(settings, node);
+                        return "当前 DSH " + hit.Version;
+                    }
+                    catch (Exception) { return ""; }
+                });
+                if (!IsDisposed && !string.IsNullOrEmpty(label) && string.IsNullOrEmpty(_runtimeInfo.Text))
+                    _runtimeInfo.Text = label;
+            }
+            catch (Exception) { }
+        }
+
+        private async Task CheckAppUpdateAsync(bool manual)
+        {
+            if (_checkingAppUpdate || IsDisposed) return;
+            _checkingAppUpdate = true;
+            string previousText = _checkAppUpdate.Text;
+            if (manual)
+            {
+                _checkAppUpdate.Enabled = false;
+                _checkAppUpdate.Text = "检查中…";
+            }
+            try
+            {
+                LauncherReleaseInfo info = await Task.Run(delegate { return LauncherUpdater.CheckLatest(); });
+                if (IsDisposed) return;
+                bool firstDetect = _latestRelease == null || !_latestRelease.HasUpdate;
+                _latestRelease = info;
+                if (info.HasUpdate)
+                {
+                    _appVersion.Text = "v" + LauncherUpdater.AppVersion + " · 有新版 v" + info.Version;
+                    _appVersion.ForeColor = Theme.Accent;
+                    _checkAppUpdate.Text = "发现新版 v" + info.Version;
+                    _checkAppUpdate.TextColor = Theme.Accent;
+                    _checkAppUpdate.Stroke = Theme.Accent;
+                    _checkAppUpdate.Invalidate();
+                    if (!manual && firstDetect)
+                    {
+                        AppendLog("检测到启动器新版本 v" + info.Version + "（当前 v" + LauncherUpdater.AppVersion
+                            + "），可点击「发现新版 v" + info.Version + "」前往 GitHub 下载。");
+                    }
+                    if (manual)
+                    {
+                        if (MessageBox.Show(this,
+                            "检测到 GitHub 最新版启动器：" + info.Title + "（v" + info.Version + "）\r\n"
+                            + "当前版本：v" + LauncherUpdater.AppVersion + "\r\n\r\n"
+                            + "是否打开 GitHub 发布页面下载更新？",
+                            "软件检测更新", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                        {
+                            try { Process.Start(info.HtmlUrl); } catch { }
+                        }
+                    }
+                }
+                else
+                {
+                    _appVersion.Text = "v" + LauncherUpdater.AppVersion;
+                    _appVersion.ForeColor = Theme.TextDim;
+                    _checkAppUpdate.Text = "检查软件更新";
+                    _checkAppUpdate.TextColor = Theme.Text;
+                    _checkAppUpdate.Stroke = Theme.Border;
+                    _checkAppUpdate.Invalidate();
+                    if (manual)
+                    {
+                        MessageBox.Show(this,
+                            "当前启动器已是最新版本：v" + LauncherUpdater.AppVersion + "。",
+                            "软件检测更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (IsDisposed) return;
+                if (manual)
+                {
+                    _checkAppUpdate.Text = previousText;
+                    if (MessageBox.Show(this,
+                        "检查 GitHub 更新失败：" + ex.Message + "\r\n\r\n是否直接打开 GitHub Releases 页面查看？",
+                        "软件检测更新", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+                    {
+                        try { Process.Start(LauncherUpdater.LatestReleasePage); } catch { }
+                    }
+                }
+            }
+            finally
+            {
+                _checkingAppUpdate = false;
+                if (!IsDisposed && manual)
+                {
+                    _checkAppUpdate.Enabled = true;
+                    if (_checkAppUpdate.Text == "检查中…") _checkAppUpdate.Text = previousText;
+                }
+            }
         }
         // ------------------------------------------------------------ 状态刷新
 
@@ -1421,6 +2559,7 @@ namespace DshLauncher
 
             _port.Enabled = !_starting;
             _clean.Enabled = !_starting;
+            _updateRuntime.Enabled = !_starting;
             bool canStart = !_starting && !listening;
             _start.Visible = canStart;
             _start.Enabled = canStart;
@@ -1518,17 +2657,20 @@ namespace DshLauncher
             }
         }
 
-        private void AppendLog(string text)
+        private void AppendLogLines(IList<string> lines)
         {
-            if (string.IsNullOrEmpty(text)) return;
-            if (WriteTimeline("启动器", text)) LoadLogTail();
-            else
+            if (lines == null || lines.Count == 0) return;
+            bool wroteAny = false;
+            LoadLogTail();
+            foreach (string raw in lines)
             {
-                LoadLogTail();
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                if (WriteTimeline("启动器", raw)) { wroteAny = true; continue; }
                 _logBuffer.Append("[").Append(DateTime.Now.ToString("HH:mm:ss.fff"))
-                    .Append("] [启动器] ").AppendLine(text.TrimEnd());
-                RenderLog();
+                    .Append("] [启动器] ").AppendLine(raw.TrimEnd());
             }
+            if (wroteAny) LoadLogTail();
+            else RenderLog();
         }
 
         // Only append new bytes observed in each snapshot; never re-group existing lines.
@@ -1663,7 +2805,11 @@ namespace DshLauncher
                 RuntimeSettings settings = RuntimeSettings.Current();
                 node = RuntimeDiscovery.FindNode(settings, RuntimeDiscovery.ProbeNode);
                 cache = RuntimeDiscovery.FindDsh(settings, node);
+                if (!string.IsNullOrEmpty(cache.NodeEngine)
+                    && !RuntimeDiscovery.NodeSatisfies(RuntimeDiscovery.ProbeNode(node), cache.NodeEngine))
+                    node = RuntimeDiscovery.FindCompatibleNode(settings, RuntimeDiscovery.ProbeNode, cache.NodeEngine);
                 workdir = RuntimeDiscovery.WorkingDirectory(settings);
+                _runtimeInfo.Text = "DSH " + cache.Version;
             }
             catch (Exception ex)
             {
@@ -1690,7 +2836,7 @@ namespace DshLauncher
                     _ownsTimeline = true;
                 }
                 _startTime = DateTime.UtcNow;
-                AppendLog("启动中…端口 " + port + "。持续等待服务就绪。");
+                AppendLog("启动中…端口 " + port + " · DSH " + cache.Version + "。持续等待服务就绪。");
                 outWriter = new StreamWriter(new FileStream(Paths.LogFile, FileMode.Create, FileAccess.Write,
                     FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false));
                 errWriter = new StreamWriter(new FileStream(Paths.ErrFile, FileMode.Create, FileAccess.Write,
@@ -1778,10 +2924,59 @@ namespace DshLauncher
             OwnedServer owned = _ownedServer;
             if (owned == null || !owned.CanStop(port))
             {
-                MessageBox.Show(this, "无法确认此端口的进程由当前启动器启动，已拒绝停止。\r\n"
-                    + "其他程序、先前启动器会话或外部启动的 DSH 请在其原终端/管理器中停止。\r\n端口、进程名或旧 pid 文件不能作为安全终止的依据。",
-                    "安全保护", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                RefreshState();
+                int forcedPid = Ports.PidOf(port);
+                if (forcedPid <= 0)
+                {
+                    RefreshState();
+                    return;
+                }
+                string processName = "";
+                try
+                {
+                    using (Process target = Process.GetProcessById(forcedPid)) processName = target.ProcessName;
+                }
+                catch (Exception) { }
+                string targetLabel = string.IsNullOrEmpty(processName) ? "未知进程" : processName;
+                if (MessageBox.Show(this,
+                    "无法确认此端口的进程由当前启动器启动。\r\n\r\n"
+                    + "端口 " + port + " 当前监听进程：" + targetLabel + " (PID " + forcedPid + ")\r\n\r\n"
+                    + "点击“是”将强制结束该进程，可能导致当前对话或任务立即中断且未保存。\r\n"
+                    + "仅在确认它是你要停止的 DSH 时继续。",
+                    "强制停止服务", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                // Recheck ownership by PID after the confirmation dialog; a recycled PID must not be killed.
+                if (Ports.PidOf(port) != forcedPid)
+                {
+                    if (!IsDisposed) MessageBox.Show(this, "端口监听进程在确认期间已变化，请重新点击停止服务。",
+                        "强制停止服务", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    RefreshState();
+                    return;
+                }
+                bool forceWasStarting = _starting;
+                _starting = false;
+                SetBusy(true, "正在强制停止服务…");
+                try
+                {
+                    using (Process target = Process.GetProcessById(forcedPid))
+                    {
+                        target.Kill();
+                        await Task.Run(delegate { try { target.WaitForExit(5000); } catch (InvalidOperationException) { } });
+                    }
+                    for (int i = 0; i < 40; i++)
+                    {
+                        await Task.Delay(150);
+                        if (IsDisposed) return;
+                        if (!Ports.IsListening(port)) break;
+                    }
+                    AppendLog(Ports.IsListening(port)
+                        ? "强制停止后端口仍在监听，请检查 PID " + forcedPid
+                        : "已强制停止外部进程 · PID " + forcedPid);
+                }
+                catch (Exception ex)
+                {
+                    _starting = forceWasStarting;
+                    if (!IsDisposed) AppendLog("强制停止失败：" + ex.Message);
+                }
+                finally { if (!IsDisposed) SetBusy(false, ""); }
                 return;
             }
             int pid = owned.Process.Id;
@@ -1811,11 +3006,149 @@ namespace DshLauncher
             finally { if (!IsDisposed) SetBusy(false, ""); }
         }
 
-        /// <summary>General npm caches are shared with unknown/running tools. No safe ownership proof: no deletion.</summary>
-        private void CleanCache()
+        private void AppendLog(string text)
         {
-            MessageBox.Show(this, RuntimeDiscovery.CleanupNotice, "清理缓存 · 安全保护",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            if (string.IsNullOrEmpty(text)) return;
+            AppendLogLines(new[] { text });
+        }
+
+        private async Task UpdateRuntime()
+        {
+            if (_busy || _starting) return;
+            if (MessageBox.Show(this,
+                "将联网查询 npm 上 @deepseek-ai/dsh 的 latest 版本，并安装到当前用户的独立 runtime。\r\n"
+                + "如果最新版需要更高 Node，将通过本机 fnm 安装并选用兼容版本；不会替换你的 fnm 默认设置或系统 Node。\r\n"
+                + "不会删除个人 profile、账号、MCP 配置或现有缓存；验证失败会保留原版本。\r\n"
+                + "不会自动停止或重启当前服务；更新完成后需要手动停止并重新启动服务以使用新版。\r\n\r\n继续？",
+                "更新 DSH 到最新版本", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            _updateRuntime.Text = "更新中…";
+            SetBusy(true, "正在检查并更新 DSH…");
+            AppendLog("开始检查并更新 DSH…");
+
+            object logLock = new object();
+            List<string> pendingLines = new List<string>();
+            bool flushQueued = false;
+            Action flushNow = delegate
+            {
+                List<string> batch;
+                lock (logLock)
+                {
+                    flushQueued = false;
+                    if (pendingLines.Count == 0) return;
+                    batch = new List<string>(pendingLines);
+                    pendingLines.Clear();
+                }
+                if (!IsDisposed) AppendLogLines(batch);
+            };
+            Action<string> postLog = delegate(string line)
+            {
+                if (string.IsNullOrWhiteSpace(line) || IsDisposed || !IsHandleCreated) return;
+                bool needSchedule = false;
+                lock (logLock)
+                {
+                    pendingLines.Add(line);
+                    if (!flushQueued) { flushQueued = true; needSchedule = true; }
+                }
+                if (!needSchedule) return;
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate { flushNow(); });
+                }
+                catch (InvalidOperationException) { }
+            };
+            try
+            {
+                RuntimeUpdateOutcome outcome = await Task.Run(delegate
+                {
+                    return RuntimeUpdater.UpdateToLatest(
+                        RuntimeSettings.Current(),
+                        RuntimeDiscovery.ProbeNode,
+                        delegate(ProcessStartInfo info) { return RuntimeUpdater.RunProcess(info, postLog); },
+                        postLog);
+                });
+                if (IsDisposed) return;
+                flushNow();
+                string message = RuntimeUpdater.Describe(outcome);
+                AppendLog(message);
+                SetBusy(false, "");
+                _runtimeInfo.Text = "当前 DSH " + outcome.Version;
+                MessageBox.Show(this, message, "更新 DSH", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                if (IsDisposed) return;
+                flushNow();
+                AppendLog("更新失败：" + ex.Message);
+                SetBusy(false, "");
+                MessageBox.Show(this, ex.Message, "更新 DSH 失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                if (!IsDisposed) _updateRuntime.Text = "更新 DSH";
+            }
+        }
+
+        private async Task CleanCache()
+        {
+            if (_busy || _starting) return;
+            if (Ports.IsListening((int)_port.Value))
+            {
+                MessageBox.Show(this, "请先停止当前服务，再清理缓存。\r\n清理不会自动停止或重启服务，也不会删除个人 profile。",
+                    "清理缓存", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            SetBusy(true, "正在扫描 DSH 旧版本缓存…");
+            CacheCleanupPlan plan;
+            try
+            {
+                plan = await Task.Run(delegate { return RuntimeCache.FindCleanup(RuntimeSettings.Current()); });
+            }
+            catch (Exception ex)
+            {
+                SetBusy(false, "");
+                MessageBox.Show(this, ex.Message, "清理缓存失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            SetBusy(false, "");
+            if (plan.Items.Count == 0)
+            {
+                MessageBox.Show(this, "没有可清理的旧版 DSH 缓存。\r\n" + RuntimeDiscovery.CleanupNotice,
+                    "清理缓存", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            StringBuilder message = new StringBuilder();
+            message.AppendLine("将清理 " + plan.Items.Count + " 项旧缓存，共约 " + (plan.TotalBytes / 1024 / 1024) + " MB：");
+            message.AppendLine();
+            int shown = 0;
+            foreach (CacheCleanupItem item in plan.Items)
+            {
+                if (shown >= 12) break;
+                message.AppendLine("  " + (item.Bytes / 1024 / 1024) + " MB   " + item.Label);
+                shown++;
+            }
+            if (plan.Items.Count > shown) message.AppendLine("  … 另外 " + (plan.Items.Count - shown) + " 项");
+            if (!string.IsNullOrEmpty(plan.SelectedVersion))
+                message.AppendLine("\r\n保留当前 DSH " + plan.SelectedVersion + "。");
+            if (plan.SkippedUnsafe > 0)
+                message.AppendLine("另有 " + plan.SkippedUnsafe + " 项因安全限制跳过（含符号链接/无法确认目录）。");
+            message.AppendLine("\r\n" + RuntimeDiscovery.CleanupNotice + "\r\n确认清理？");
+            if (MessageBox.Show(this, message.ToString(), "清理缓存", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+
+            SetBusy(true, "正在清理 DSH 缓存…");
+            try
+            {
+                CacheCleanupResult result = await Task.Run(delegate { return RuntimeCache.Delete(plan); });
+                string summary = "清理完成：删除 " + result.Deleted + " 项，释放约 " + (result.FreedBytes / 1024 / 1024) + " MB"
+                    + (result.Skipped > 0 ? "；" + result.Skipped + " 项被占用或跳过" : "");
+                AppendLog(summary);
+                MessageBox.Show(this, summary, "清理缓存", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("清理失败：" + ex.Message);
+                MessageBox.Show(this, ex.Message, "清理缓存失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally { if (!IsDisposed) SetBusy(false, ""); }
         }
 
         private void CopyUrl()

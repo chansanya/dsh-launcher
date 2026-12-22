@@ -14,16 +14,16 @@ DeepSeek Harness Web 的社区启动工具：Windows 桌面/托盘启动器，Li
 | --- | --- |
 | Windows | Windows 10/11 x64、.NET Framework 4.8 或兼容的 4.8.1 |
 | Linux | Bash 4+、GNU coreutils；服务模式需要 systemd，系统级安装还需管理员权限 |
-| 共同依赖 | Node.js 至少 24.9.0；当前验证的 DSH 为 `@deepseek-ai/dsh@0.2.2-rc.5` |
+| 共同依赖 | Node.js（版本须满足所装 DSH 包声明的 `engines.node`）；DSH 版本不固定，以 npm 包的 `latest` 标签为准 |
 
-先安装受支持的 Node 24 LTS，在将来实际运行 DSH 的普通用户终端执行：
+先安装 Node.js（最新版 DSH 可能要求较新的 Node 24 LTS 或更高），在将来实际运行 DSH 的普通用户终端执行：
 
 ```text
 node --version
-npm install -g @deepseek-ai/dsh@0.2.2-rc.5
+npm install -g @deepseek-ai/dsh@latest
 ```
 
-启动器不捆绑 Node/DSH，也不会在每次启动时通过 npm/npx 下载。上游包安装可能下载依赖、执行安装脚本，请使用可信源。Linux 不要用 `sudo npm install` 准备 root 的代理环境。
+启动器不捆绑 Node/DSH，也不会在每次启动时自动联网。**DSH 版本不固定**：Windows 启动器可点击“更新 DSH”查询 npm `@latest` 并更新；若最新版声明更高的 `engines.node` 且本机没有兼容 Node，会通过本机 `fnm` 安装并选用兼容的 Node 版本（不改你的 fnm 默认设置或系统 Node）；若找不到 fnm 会明确提示。Linux 见下方更新步骤。上游包安装可能下载依赖、执行安装脚本，请使用可信源。Linux 不要用 `sudo npm install` 准备 root 的代理环境。
 
 ## Windows：解压后双击
 
@@ -32,11 +32,14 @@ npm install -g @deepseek-ai/dsh@0.2.2-rc.5
 3. 启动中/运行中隐藏启动按钮；慢启动会持续等待，不把固定等待时长当作失败。
 4. 最小化或点击关闭按钮会收起到托盘；双击鲸鱼或右键“显示启动器”恢复。**保持会话时请收起到托盘，不要退出启动器**：退出虽不主动停止 DSH，但会关闭重定向输出管道，不能保证关联进程继续可用。
 5. 日志向下追加；底部自动跟随，上翻或选中文字时保留位置。“清空日志”只清当前显示，不删磁盘历史或访问凭证。
-6. 停止只授权当前实例自己启动并保留句柄的进程。其他窗口或终端启动的服务可以查看，但不能仅凭端口/PID 获得停止授权。
+6. 正常“停止服务”仍只自动授权当前实例自己启动并保留句柄的进程。若端口由旧启动器/外部 DSH 占用，点击停止后会显示端口监听进程名和 PID；确认“强制停止”后会结束该进程并再次检查端口，默认选择为“否”。强制停止可能中断正在进行的对话或任务，请确认目标后再操作。
+7. 窗口底部“更新 DSH”会查询 npm 的 `latest` 标签，校验最新版声明的 `engines.node`，并安装到当前用户的独立版本目录（`%LOCALAPPDATA%\dsh-launcher\versions\<版本>`）。如果已安装 Node 都不满足要求，启动器会调用本机 `fnm install <兼容主版本>`（例如当前范围会执行 `fnm install 24`），再从 fnm 已安装版本中选择兼容 Node 来安装最新 DSH；不会替换你的 fnm 默认版本、系统 Node 或 PATH。可以在服务运行时更新（写入独立目录，不打断当前服务）；更新完成后手动停止并重新启动服务才会使用新版。不删除个人 profile、账号、MCP 配置或旧缓存。fnm 不可用、下载或安装失败时保留原 DSH/Node 并给出原因。若显式设置了不兼容的 `DSH_LAUNCHER_NODE`，会提示你升级该 Node 或取消覆盖，不会绕开你的固定设置。
 
-默认工作目录为当前用户主目录，日志/PID 位于该用户 `.dsh` 下的 `dsh-web*` 文件。DSH 继承的 `DSH_HOME` 不改变启动器日志位置。通用缓存递归清理已禁用，避免误删运行中的 MCP 或知识图谱。
+默认工作目录为当前用户主目录，日志/PID 位于该用户 `.dsh` 下的 `dsh-web*` 文件。DSH 继承的 `DSH_HOME` 不改变启动器日志位置。
 
-自动发现当前用户已安装的 Node、fnm/nvm、全局 npm DSH 和缓存，不依赖作者的用户名/路径。可选环境变量：
+“清理缓存”要求先停止服务，清理范围包括旧/废弃的 npx 缓存、旧版本 DSH 的 npx 缓存、启动器管理的旧 runtime 版本，以及未完成的更新暂存目录。当前/最新 DSH、MCP 相关包（如 `@modelcontextprotocol/*`、名称含 `mcp`、server-memory、server-github、context7-mcp 等）、个人 profile、账号、日志和共享 npm `_cacache` 均保留；无法确认包名的目录、符号链接或重解析点跳过。删除前会列出项目、大小并请求确认。
+
+自动发现当前用户已安装的 Node、fnm/nvm、启动器管理的兼容 Node、全局 npm DSH 和缓存，不依赖作者的用户名/路径。可选环境变量：
 
 | 变量 | 用途 |
 | --- | --- |
@@ -44,7 +47,11 @@ npm install -g @deepseek-ai/dsh@0.2.2-rc.5
 | `DSH_LAUNCHER_DSH_BIN` | DSH JavaScript 入口绝对路径，如 `lib/bin.js`，不是 `dsh.cmd` |
 | `DSH_LAUNCHER_RUNTIME` | 已安装 npm prefix 或 DSH 包目录 |
 | `DSH_LAUNCHER_WORKDIR` | 已存在的工作目录绝对路径 |
+| `DSH_LAUNCHER_NPM_CLI` | 自定义 `npm-cli.js` 绝对路径（更新 DSH 时使用；默认取所选 Node 自带的 npm） |
+| `DSH_LAUNCHER_FNM` | fnm 不在 PATH 时，指定 `fnm.exe` 的绝对路径 |
 | `npm_config_prefix` / `npm_config_cache` | 自定义全局安装/缓存查找位置 |
+
+自动发现会优先使用启动器管理的版本目录，否则从已安装的全局 npm、用户 runtime、`DSH_INSTALL_DIR` 和 npx 缓存中选择语义版本最新的完整包；不会固定某一个版本或缓存哈希。`DSH_LAUNCHER_DSH_BIN` / `DSH_LAUNCHER_RUNTIME` 显式覆盖保持最高优先级，“更新 DSH”不会擅自替换它们。
 
 ## Linux：默认系统级，你常用的短命令
 
@@ -117,6 +124,21 @@ journalctl --user -u dsh-web -f
 
 用户级注销后常驻通常还需要显式配置 linger，详见 Linux 文档。**两套默认都用 3080，不能同时启动；切换前手动停止旧模式。** 此前安装的用户级服务继续使用 `--user` 管理。
 
+### Linux 更新 DSH 到最新版
+
+Linux 没有 Windows 桌面“更新 DSH”按钮，按服务实际运行账号执行 npm 更新，再重启或重新注册服务：
+
+```bash
+# 在服务运行账号下；不要 sudo npm
+npm install -g @deepseek-ai/dsh@latest
+sudo systemctl restart dsh       # 仅当 Node 和 DSH 入口路径未变化时
+# 若升级了 Node 或入口路径变化，重新生成 unit 后再重启：
+sudo bash linux/install.sh --run-as "$USER"
+sudo systemctl restart dsh
+```
+
+用户级把 `dsh` 换成 `dsh-web` 并使用 `systemctl --user`。启动前确认当前 Node 满足所装 DSH 的 `engines.node`。更新只替换 npm 安装和启动器路径，不改个人 profile。
+
 ### 卸载与远程访问
 
 ```bash
@@ -132,7 +154,7 @@ bash linux/uninstall.sh --user
 ssh -N -L 3080:127.0.0.1:3080 your-ssh-alias
 ```
 
-## 从源码构建与验证
+## 从源码构建
 
 本节仅供克隆源码仓库的开发者使用，Release 用户无需编译。
 
@@ -141,18 +163,7 @@ ssh -N -L 3080:127.0.0.1:3080 your-ssh-alias
 .\build.cmd dsh-launcher-new.exe    # 目标被占用时显式改名，不会杀进程
 .\build.cmd /nopause                # 不等待按键
 .\scripts\check-release.ps1
-.\scripts\test-windows.ps1
 ```
-
-Windows 测试会使用独立 STA 测试窗口和临时数据，不启停真实 DSH。Linux 测试：
-
-```bash
-shellcheck -x -P linux linux/*.sh tests/linux/*.sh
-bash tests/linux/test.sh
-sudo bash tests/linux/test-system.sh
-```
-
-系统级测试只在私有 staging 根调用 mock，不安装真实服务。CI 验证不等于已在所有 Linux 发行版验证真实开机/注销和长期运行。
 
 [更新记录](CHANGELOG.md) · [安全说明](SECURITY.md) · [图标及上游权利说明](THIRD_PARTY_NOTICES.md)
 
